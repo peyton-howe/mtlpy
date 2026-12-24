@@ -64,8 +64,13 @@ class Buffer:
         buf        = self.to_storage(StorageMode.SHARED)
         nbytes     = buf.size * buf.dtype.itemsize
         ctypes_arr = (ctypes.c_byte * nbytes).from_address(buf._buf.data_ptr)
+        # Keeps the (possibly materialized) Buffer alive. On ctypes_arr, not
+        # just arr: NumPy collapses a view's .base past arr when the view is
+        # a plain ndarray (np.asarray(arr), arr.view(np.ndarray)), so arr may
+        # be freed while its memory is still in use. ctypes_arr can't be.
+        ctypes_arr._mtlpy_buf = buf
         arr        = np.ctypeslib.as_array(ctypes_arr).view(buf.dtype).view(_BackedArray)
-        arr._mtlpy_buf = buf            # keep the (possibly materialized) Buffer alive
+        arr._mtlpy_buf = buf
         if buf is not self:
             # buf is a throwaway snapshot to_storage() just materialized --
             # writing into it would silently never reach self's real memory,

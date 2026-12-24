@@ -144,6 +144,27 @@ def test_buffer_outlives_local_python_refs(device):
     np.testing.assert_allclose(view, [1.0, 2.0, 3.0])
 
 
+@pytest.mark.parametrize("make_view", [
+    lambda buf: np.asarray(buf.contents),
+    lambda buf: buf.contents.view(np.ndarray),
+    lambda buf: np.asarray(buf.contents)[1:].reshape(-1, 1),
+])
+def test_buffer_outlives_plain_ndarray_views(device, make_view):
+    """Same as above for views that aren't _BackedArrays: NumPy points their
+    .base past the array holding the backref, so these used to be left
+    pointing at freed (and soon reused) GPU memory."""
+    import weakref
+
+    buf = device.buffer(np.arange(4, dtype=np.float32))
+    ref = weakref.ref(buf)
+    view = make_view(buf)
+    del buf
+    gc.collect()
+    assert ref() is not None
+    del view
+    assert ref() is None  # and released with the last view
+
+
 def test_concurrent_dispatch_from_multiple_threads(device):
     """Pipeline.run releases the GIL for its whole duration (see
     py::call_guard<gil_scoped_release>() in bindings.cpp), so multiple
