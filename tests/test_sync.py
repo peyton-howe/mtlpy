@@ -175,6 +175,20 @@ def test_inline_fences_released_after_waited_dispatch(device):
     assert all(ref.released_within() for ref in refs)
 
 
+def test_discarded_command_buffer_releases_what_it_encoded(device):
+    """A CommandBuffer dropped without commit() must not leave its
+    MTLCommandBuffer (and everything that retains) behind."""
+    pipeline = device.compile(shader.add_kernel("float"), "add")
+    buffers = [device.buffer(np.ones(4, dtype=np.float32)) for _ in range(3)]
+    refs = [_NativeRef(b._buf.mtl_ptr) for b in buffers]
+    cb = device.command_buffer()
+    pipeline.run(buffers, 4, cb=cb, signal_fences=[_inline_fence(device, refs)])
+    del buffers, cb
+    gc.collect()
+
+    assert all(ref.released_within() for ref in refs)
+
+
 def test_inline_events_outlive_unwaited_commit(device):
     gate = device.shared_event()
     cb = device.command_buffer()

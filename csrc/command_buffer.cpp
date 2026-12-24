@@ -2,11 +2,17 @@
 #include "event.h"
 #include "fence.h"
 #include "metal_error.h"
+#include "pool_guard.h"
 #include <stdexcept>
 
 namespace mtlpy {
 
 CommandBuffer::CommandBuffer(MTL::CommandQueue* queue) {
+    // Without a pool here, commandBuffer()'s own autoreleased reference
+    // (see below) would never be drained on a thread that has none, e.g.
+    // Python's main thread: every command buffer would leak, along with
+    // everything it retains if it's never committed.
+    PoolGuard guard;
     cmd_ = queue->commandBuffer();
     if (!cmd_)
         throw std::runtime_error("Failed to create Metal command buffer");
@@ -31,6 +37,7 @@ CommandBuffer::CommandBuffer(MTL::CommandQueue* queue) {
 }
 
 CommandBuffer::~CommandBuffer() {
+    PoolGuard guard;
     // If commit() was never called (e.g. the Python context manager's
     // __exit__ deliberately skips it after an exception, to discard a
     // partially-encoded batch), an encoder() that was already created is
@@ -95,6 +102,7 @@ void CommandBuffer::close_encoder() {
 }
 
 void CommandBuffer::encode_wait_for_event(Event* event, uint64_t value) {
+    PoolGuard guard;
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     close_encoder();
@@ -103,6 +111,7 @@ void CommandBuffer::encode_wait_for_event(Event* event, uint64_t value) {
 }
 
 void CommandBuffer::encode_signal_event(Event* event, uint64_t value) {
+    PoolGuard guard;
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     close_encoder();
@@ -116,6 +125,7 @@ void CommandBuffer::mark_failed() {
 }
 
 std::pair<double, double> CommandBuffer::commit(bool wait) {
+    PoolGuard guard;
     std::lock_guard<std::mutex> lock(mutex_);
     if (committed_)
         throw std::runtime_error("CommandBuffer already committed");

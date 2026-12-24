@@ -178,6 +178,7 @@ CommandBuffer* Device::create_command_buffer(Queue* queue) {
 }
 
 Queue* Device::create_queue() {
+    PoolGuard guard;
     auto* q = device_->newCommandQueue();
     if (!q)
         throw std::runtime_error("Failed to create Metal command queue");

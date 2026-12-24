@@ -3,6 +3,8 @@ dispatches into one MTLCommandBuffer submission instead of each paying its
 own command-buffer-create + commit + waitUntilCompleted round trip.
 """
 import gc
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -218,3 +220,23 @@ def test_many_command_buffers_mixed_committed_and_gced(device):
         else:
             live.append(cb)  # keep some alive out of creation order
     del live
+
+
+def _run_isolated(source):
+    """Runs source in its own process: a regression in the tests using this
+    hangs with the GIL held, which no in-process timeout could interrupt."""
+    proc = subprocess.run([sys.executable, "-c", source],
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_discarded_command_buffers_do_not_exhaust_the_queue():
+    """An MTLCommandQueue only allows 64 uncompleted command buffers, and
+    blocks when asked for another. Dropping a CommandBuffer without
+    committing it has to give its slot back."""
+    _run_isolated("""
+import mtlpy
+device = mtlpy.Device(cache_path=False)
+for _ in range(200):
+    device.command_buffer()
+""")
