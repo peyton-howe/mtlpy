@@ -3,6 +3,7 @@ dispatches into one MTLCommandBuffer submission instead of each paying its
 own command-buffer-create + commit + waitUntilCompleted round trip.
 """
 import gc
+import os
 import subprocess
 import sys
 
@@ -222,11 +223,12 @@ def test_many_command_buffers_mixed_committed_and_gced(device):
     del live
 
 
-def _run_isolated(source):
+def _run_isolated(source, **env):
     """Runs source in its own process: a regression in the tests using this
-    hangs with the GIL held, which no in-process timeout could interrupt."""
+    hangs with the GIL held or aborts, neither of which pytest can catch."""
     proc = subprocess.run([sys.executable, "-c", source],
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, timeout=30,
+                          env={**os.environ, **env})
     assert proc.returncode == 0, proc.stderr
 
 
@@ -240,3 +242,22 @@ device = mtlpy.Device(cache_path=False)
 for _ in range(200):
     device.command_buffer()
 """)
+
+
+def test_fence_signaled_then_waited_on_in_one_batch_is_valid():
+    """Metal forbids waiting on a fence after updating it in the same encoder,
+    so a batch doing that has to be split into two. Only Metal's validation
+    layer checks this (by aborting)."""
+    _run_isolated("""
+import mtlpy, numpy as np
+from mtlpy import shader
+device = mtlpy.Device(cache_path=False)
+add = device.compile(shader.add_kernel("float"), "add")
+one, a, b, c = (device.buffer(np.ones(3, dtype=np.float32)) for _ in range(4))
+fence = device.fence()
+with device.command_buffer() as cb:
+    add.run([one, one, a], 3, cb=cb, signal_fences=[fence])
+    add.run([a, one, b], 3, cb=cb, wait_fences=[fence], signal_fences=[fence])
+    add.run([b, one, c], 3, cb=cb, wait_fences=[fence])
+np.testing.assert_allclose(c.contents, [4.0, 4.0, 4.0])
+""", MTL_DEBUG_LAYER="1")

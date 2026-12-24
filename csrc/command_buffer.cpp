@@ -71,6 +71,12 @@ void CommandBuffer::encode(MTL::ComputePipelineState* state,
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     try {
+        for (auto* f : wait_fences) {
+            if (updated_fences_.count(f->mtl())) {
+                close_encoder();
+                break;
+            }
+        }
         if (!encoder_) {
             encoder_ = cmd_->computeCommandEncoder();
             if (!encoder_)
@@ -83,8 +89,10 @@ void CommandBuffer::encode(MTL::ComputePipelineState* state,
         }
         for (auto* f : wait_fences)
             retained_.add(f->mtl());
-        for (auto* f : signal_fences)
+        for (auto* f : signal_fences) {
             retained_.add(f->mtl());
+            updated_fences_.insert(f->mtl());
+        }
         fn(encoder_);
     } catch (...) {
         failed_ = true;
@@ -98,6 +106,7 @@ void CommandBuffer::close_encoder() {
         encoder_->release();
         encoder_ = nullptr;
         last_state_ = nullptr;
+        updated_fences_.clear();
     }
 }
 

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include "retained_objects.h"
@@ -42,7 +43,9 @@ public:
     // identical, redundant setComputePipelineState on every dispatch).
     //
     // wait_fences/signal_fences are the fences fn encodes waits/updates for:
-    // they're retained until the GPU has finished with this CommandBuffer.
+    // they're retained until the GPU has finished with this CommandBuffer,
+    // and a wait on a fence already updated in the currently-open encoder
+    // starts a new encoder first (Metal forbids that within one encoder).
     //
     // Throws (and marks this CommandBuffer failed -- see below) if called
     // after commit(), or if fn throws.
@@ -112,6 +115,7 @@ private:
     MTL::CommandBuffer*         cmd_;      // +1 owned (explicitly retained)
     MTL::ComputeCommandEncoder* encoder_ = nullptr;  // +1 owned once created
     MTL::ComputePipelineState*  last_state_ = nullptr;  // non-owning; last state set on encoder_
+    std::unordered_set<MTL::Fence*> updated_fences_;  // non-owning; updated in encoder_ so far
     // Fences/events encoded so far. Handed over to cmd_'s completion handler
     // by commit(wait=false), since this object may be destroyed right after.
     RetainedObjects             retained_;
