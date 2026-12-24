@@ -3,6 +3,9 @@ and Device.queue() -- explicit GPU<->GPU and CPU<->GPU ordering beyond the
 "one serial queue, commit order is enough" model the rest of the test suite
 relies on (see test_async.py, test_command_buffer.py).
 """
+import ctypes
+import gc
+import sys
 import threading
 import time
 
@@ -53,6 +56,144 @@ def test_fence_orders_two_self_contained_dispatches_on_same_queue(device):
     add_pipeline.run([mid, ones, out], 3, wait=True, wait_fences=[fence])
 
     np.testing.assert_allclose(out.contents, [12.0, 22.0, 32.0])
+
+
+# ---------------------------------------------------------------------------
+# Fence/Event lifetime
+# ---------------------------------------------------------------------------
+
+class _NativeRef:
+    """Holds its own +1 on a Metal object, so its retain count can still be
+    read after every mtlpy wrapper for it is gone."""
+
+    _cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    _cf.CFRetain.argtypes = _cf.CFRelease.argtypes = _cf.CFGetRetainCount.argtypes = [ctypes.c_void_p]
+    _cf.CFRetain.restype = ctypes.c_void_p
+    _cf.CFRelease.restype = None
+    _cf.CFGetRetainCount.restype = ctypes.c_long
+
+    def __init__(self, ptr):
+        self._ptr = ptr
+        self._cf.CFRetain(ptr)
+
+    def __del__(self):
+        self._cf.CFRelease(self._ptr)
+
+    def other_owners(self):
+        return self._cf.CFGetRetainCount(self._ptr) - 1
+
+    def released_within(self, seconds=5.0):
+        # Completion handlers run on a Metal thread, shortly after the GPU
+        # work itself is done -- poll rather than expecting it immediately.
+        deadline = time.perf_counter() + seconds
+        while self.other_owners() and time.perf_counter() < deadline:
+            time.sleep(0.005)
+        return self.other_owners() == 0
+
+
+def _inline_fence(device, refs):
+    fence = device.fence()
+    refs.append(_NativeRef(fence._fence.mtl_ptr))
+    return fence
+
+
+def test_repeated_run_does_not_accumulate_references(device):
+    """Pipeline.run() used to tie its two (new on every call) fence lists to
+    the Pipeline forever: a leak, and quadratic total time, since nanobind
+    searches every reference already held on each call."""
+    pipeline = device.compile(shader.add_kernel("float"), "add")
+    a, b, out = (device.buffer(np.ones(4, dtype=np.float32)) for _ in range(3))
+    fence = device.fence()
+
+    def lists_alive():
+        gc.collect()
+        return sum(type(o) is list for o in gc.get_objects())
+
+    lists_before = lists_alive()
+    refs_before = sys.getrefcount(fence._fence)
+    for _ in range(5):
+        with device.command_buffer() as cb:
+            for _ in range(20):
+                pipeline.run([a, b, out], 4, cb=cb)
+                pipeline.run([a, b, out], 4, cb=cb, signal_fences=[fence])
+        pipeline.run([a, b, out], 4, wait_fences=[fence])
+
+    assert sys.getrefcount(fence._fence) == refs_before
+    assert lists_alive() - lists_before < 20  # was 2 per run() call: 410
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_inline_fences_outlive_unwaited_dispatch(device, batched):
+    """Fences passed inline must survive until the GPU is done with them, even
+    with nothing on the Python side referencing them (or the CommandBuffer)
+    any more -- and must then actually be released."""
+    pipeline = device.compile(shader.add_kernel("float"), "add")
+    a, b, out = (device.buffer(np.ones(4, dtype=np.float32)) for _ in range(3))
+    gate = device.shared_event()
+    refs = []
+
+    # Holds the GPU back until gate is signaled. The dispatches below write
+    # the same buffer, so hazard tracking orders them after this one.
+    blocker = device.command_buffer()
+    blocker.wait_for_event(gate, 1)
+    pipeline.run([a, b, out], 4, cb=blocker)
+    blocker.commit(wait=False)
+
+    for _ in range(20):
+        fences = dict(wait_fences=[_inline_fence(device, refs)],
+                      signal_fences=[_inline_fence(device, refs)])
+        if batched:
+            cb = device.command_buffer()
+            pipeline.run([a, out, out], 4, cb=cb, **fences)
+            cb.commit(wait=False)
+            del cb
+        else:
+            pipeline.run([a, out, out], 4, wait=False, **fences)
+        del fences
+    gc.collect()
+    try:
+        assert all(ref.other_owners() > 0 for ref in refs)
+    finally:
+        gate.signal(1)
+
+    pipeline.run([a, out, out], 4)  # completes after everything above
+    np.testing.assert_allclose(out.contents, np.full(4, 23.0))
+    assert all(ref.released_within() for ref in refs)
+
+
+def test_inline_fences_released_after_waited_dispatch(device):
+    pipeline = device.compile(shader.add_kernel("float"), "add")
+    a, b, out = (device.buffer(np.ones(4, dtype=np.float32)) for _ in range(3))
+    refs = []
+
+    pipeline.run([a, b, out], 4, signal_fences=[_inline_fence(device, refs)])
+    cb = device.command_buffer()
+    pipeline.run([a, b, out], 4, cb=cb, signal_fences=[_inline_fence(device, refs)])
+    cb.commit()
+    gc.collect()
+
+    assert all(ref.released_within() for ref in refs)
+
+
+def test_inline_events_outlive_unwaited_commit(device):
+    gate = device.shared_event()
+    cb = device.command_buffer()
+    cb.wait_for_event(gate, 1)
+    refs = []
+    for encode in (cb.wait_for_event, cb.signal_event):
+        event = device.event()
+        refs.append(_NativeRef(event._event.mtl_ptr))
+        encode(event, 0 if encode == cb.wait_for_event else 1)
+        del event
+    cb.commit(wait=False)
+    gc.collect()
+    try:
+        assert all(ref.other_owners() > 0 for ref in refs)
+    finally:
+        gate.signal(1)
+    # Released once the GPU is done, not when cb is eventually dropped.
+    assert all(ref.released_within() for ref in refs)
+    del cb
 
 
 # ---------------------------------------------------------------------------

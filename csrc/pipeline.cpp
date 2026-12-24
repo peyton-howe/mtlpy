@@ -4,6 +4,7 @@
 #include "fence.h"
 #include "metal_error.h"
 #include "pool_guard.h"
+#include "retained_objects.h"
 #include "sampler.h"
 #include "texture.h"
 #include <cmath>
@@ -190,8 +191,9 @@ std::pair<double, double> Pipeline::run(
             // CommandBuffer::commit() after encoding every dispatch it
             // wants batched together. Metal's own encoder-side setBuffer/
             // setTexture retain the resources for us, same guarantee the
-            // self-contained path below relies on for wait=false.
-            external_cb->encode(state_, bind_resources_and_dispatch);
+            // self-contained path below relies on for wait=false. Fences
+            // have no such documented guarantee, so encode() retains them.
+            external_cb->encode(state_, wait_fences, signal_fences, bind_resources_and_dispatch);
             return {0.0, 0.0};
         }
 
@@ -214,6 +216,16 @@ std::pair<double, double> Pipeline::run(
         bind_resources_and_dispatch(encoder);
         encoder_guard.end();
 
+        if (!wait) {
+            // The caller may drop its Fences as soon as this returns. With
+            // wait=true its own references outlive the dispatch instead.
+            RetainedObjects fences;
+            for (auto* f : wait_fences)
+                fences.add(f->mtl());
+            for (auto* f : signal_fences)
+                fences.add(f->mtl());
+            fences.release_when_completed(cmd);
+        }
         cmd->commit();
 
         if (wait) {

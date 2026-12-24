@@ -4,10 +4,13 @@
 #include <functional>
 #include <mutex>
 #include <utility>
+#include <vector>
+#include "retained_objects.h"
 
 namespace mtlpy {
 
 class Event;
+class Fence;
 
 // Lets multiple Pipeline::run() dispatches share one MTL::CommandBuffer
 // (and one MTL::ComputeCommandEncoder) instead of each paying its own
@@ -38,9 +41,14 @@ public:
     // Pipeline -- the common batching case -- would otherwise reissue an
     // identical, redundant setComputePipelineState on every dispatch).
     //
+    // wait_fences/signal_fences are the fences fn encodes waits/updates for:
+    // they're retained until the GPU has finished with this CommandBuffer.
+    //
     // Throws (and marks this CommandBuffer failed -- see below) if called
     // after commit(), or if fn throws.
     void encode(MTL::ComputePipelineState* state,
+                const std::vector<Fence*>& wait_fences,
+                const std::vector<Fence*>& signal_fences,
                 const std::function<void(MTL::ComputeCommandEncoder*)>& fn);
 
     // Encodes a command-buffer-level wait on `event` reaching `value` --
@@ -104,6 +112,9 @@ private:
     MTL::CommandBuffer*         cmd_;      // +1 owned (explicitly retained)
     MTL::ComputeCommandEncoder* encoder_ = nullptr;  // +1 owned once created
     MTL::ComputePipelineState*  last_state_ = nullptr;  // non-owning; last state set on encoder_
+    // Fences/events encoded so far. Handed over to cmd_'s completion handler
+    // by commit(wait=false), since this object may be destroyed right after.
+    RetainedObjects             retained_;
     bool                        committed_ = false;
     bool                        failed_ = false;
 };

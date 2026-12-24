@@ -1,5 +1,6 @@
 #include "command_buffer.h"
 #include "event.h"
+#include "fence.h"
 #include "metal_error.h"
 #include <stdexcept>
 
@@ -57,6 +58,8 @@ void CommandBuffer::check_encodable() const {
 }
 
 void CommandBuffer::encode(MTL::ComputePipelineState* state,
+                            const std::vector<Fence*>& wait_fences,
+                            const std::vector<Fence*>& signal_fences,
                             const std::function<void(MTL::ComputeCommandEncoder*)>& fn) {
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
@@ -71,6 +74,10 @@ void CommandBuffer::encode(MTL::ComputePipelineState* state,
             encoder_->setComputePipelineState(state);
             last_state_ = state;
         }
+        for (auto* f : wait_fences)
+            retained_.add(f->mtl());
+        for (auto* f : signal_fences)
+            retained_.add(f->mtl());
         fn(encoder_);
     } catch (...) {
         failed_ = true;
@@ -91,6 +98,7 @@ void CommandBuffer::encode_wait_for_event(Event* event, uint64_t value) {
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     close_encoder();
+    retained_.add(event->mtl());
     cmd_->encodeWait(event->mtl(), value);
 }
 
@@ -98,6 +106,7 @@ void CommandBuffer::encode_signal_event(Event* event, uint64_t value) {
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     close_encoder();
+    retained_.add(event->mtl());
     cmd_->encodeSignalEvent(event->mtl(), value);
 }
 
@@ -118,10 +127,13 @@ std::pair<double, double> CommandBuffer::commit(bool wait) {
 
     if (encoder_)
         encoder_->endEncoding();
+    if (!wait)
+        retained_.release_when_completed(cmd_);
     cmd_->commit();
 
     if (wait) {
         cmd_->waitUntilCompleted();
+        retained_.clear();
         throw_if_command_buffer_error(cmd_, "GPU execution");
         return {cmd_->GPUStartTime(), cmd_->GPUEndTime()};
     }

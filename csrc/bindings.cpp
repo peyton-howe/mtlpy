@@ -59,9 +59,8 @@ NB_MODULE(_mtlpy, m) {
              nb::arg("label"), nb::arg("queue") = nullptr,
              nb::rv_policy::take_ownership,
              nb::keep_alive<0, 1>(),   // keep Device alive while CaptureScope is alive
-             nb::keep_alive<0, 3>())   // ...and queue too, if given (same MTLResource-vs-not
-                                       // rationale as CommandBuffer::encode_wait_for_event's
-                                       // keep_alive, see above)
+             nb::keep_alive<0, 3>())   // ...and queue too, if given (a CaptureScope isn't
+                                       // documented as retaining the queue it's scoped to)
         .def_prop_ro("mtl_ptr", [](const Device& d) {
             // The id<MTLDevice> handle itself -- raw, non-owning (this
             // Device's destructor still owns the real release()). For
@@ -344,20 +343,13 @@ NB_MODULE(_mtlpy, m) {
              // blocks on waitUntilCompleted() when wait=True.
              nb::call_guard<nb::gil_scoped_release>())
         .def("encode_wait_for_event", &CommandBuffer::encode_wait_for_event,
-             nb::arg("event"), nb::arg("value"),
-             // Unlike buffers/textures/samplers (which Metal's own encoder
-             // retains internally once bound -- see Pipeline::run's binding
-             // below), MTLEvent isn't an MTLResource and isn't documented as
-             // being retained by encodeWaitForEvent/encodeSignalEvent -- keep
-             // this CommandBuffer's Python wrapper holding a reference to
-             // `event` for as long as the CommandBuffer itself is alive, so
-             // a caller passing a throwaway `device.event()` inline can't
-             // have it garbage-collected (and the underlying MTL::Event
-             // released) while a wait=False commit is still pending on it.
-             nb::keep_alive<1, 2>())
+             // No keep_alive on event here or below: CommandBuffer retains the
+             // MTL::Event natively until the GPU has finished with it, which
+             // also covers this wrapper being dropped right after
+             // commit(wait=False) -- a Python-side keep_alive wouldn't.
+             nb::arg("event"), nb::arg("value"))
         .def("encode_signal_event", &CommandBuffer::encode_signal_event,
-             nb::arg("event"), nb::arg("value"),
-             nb::keep_alive<1, 2>());  // same rationale as encode_wait_for_event above
+             nb::arg("event"), nb::arg("value"));
 
     nb::class_<Pipeline>(m, "Pipeline")
         .def("run", &Pipeline::run,
@@ -373,16 +365,13 @@ NB_MODULE(_mtlpy, m) {
              // blocks every other Python thread for the entire GPU round
              // trip (confirmed: a background thread made ~zero progress
              // during the call, not just some).
-             nb::call_guard<nb::gil_scoped_release>(),
-             // Same rationale as CommandBuffer::encode_wait_for_event's
-             // keep_alive above: MTL::Fence isn't an MTLResource, so there's
-             // no guaranteed internal retain from waitForFence/updateFence
-             // to lean on the way setBuffer/setTexture's does. Ties each
-             // list's lifetime (and thus every Fence element it holds a
-             // reference to) to this Pipeline, which callers already keep
-             // alive for as long as they keep dispatching -- comfortably
-             // longer than any one in-flight dispatch needs.
-             nb::keep_alive<1, 9>(), nb::keep_alive<1, 10>())
+             //
+             // No keep_alive on the fence lists: Pipeline::run retains each
+             // MTL::Fence natively until the GPU has finished with it. (A
+             // keep_alive<Pipeline, list> would pin the lists, which are new
+             // on every call, for the Pipeline's lifetime -- and nanobind
+             // scans all of a nurse's previous patients on each call.)
+             nb::call_guard<nb::gil_scoped_release>())
         .def("thread_execution_width",      &Pipeline::thread_execution_width)
         .def("max_threads_per_threadgroup", &Pipeline::max_threads_per_threadgroup);
 
