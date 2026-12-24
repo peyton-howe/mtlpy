@@ -262,3 +262,17 @@ def test_staging_buffer_while_heap_is_in_use(device):
     second = device._staging_buffer(1 << 16, np.float32)
     third = device._staging_buffer(1 << 16, np.float32)
     assert len({b._buf.data_ptr for b in (first, second, third)}) == 3
+
+
+def test_failed_device_construction_releases_device(device, tmp_path):
+    import ctypes
+
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cf.CFGetRetainCount.argtypes = [ctypes.c_void_p]
+    cf.CFGetRetainCount.restype = ctypes.c_long
+
+    before = cf.CFGetRetainCount(device.mtl_ptr)  # one MTLDevice per process
+    for _ in range(50):
+        with pytest.raises(RuntimeError):
+            Device(cache_path=str(tmp_path / ("x" * 300)))  # ENAMETOOLONG
+    assert cf.CFGetRetainCount(device.mtl_ptr) - before < 50  # was 3 per Device

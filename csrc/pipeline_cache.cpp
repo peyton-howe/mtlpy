@@ -48,8 +48,9 @@ PipelineCache::PipelineCache(MTL::Device* device, const std::optional<std::strin
 
     PoolGuard guard;
 
+    const bool exists = fs::exists(archive_path_);  // may throw, so before allocating
     auto* descriptor = MTL::BinaryArchiveDescriptor::alloc()->init();
-    if (fs::exists(archive_path_))
+    if (exists)
         descriptor->setUrl(url_for(archive_path_));
 
     NS::Error* error = nullptr;

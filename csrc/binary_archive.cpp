@@ -20,8 +20,9 @@ BinaryArchive::BinaryArchive(MTL::Device* device, const std::string& path)
     : path_(path)
 {
     PoolGuard guard;
+    const bool exists = !path.empty() && fs::exists(path);  // may throw, so before allocating
     auto* descriptor = MTL::BinaryArchiveDescriptor::alloc()->init();
-    if (!path.empty() && fs::exists(path))
+    if (exists)
         descriptor->setUrl(url_for(path));
 
     NS::Error* error = nullptr;

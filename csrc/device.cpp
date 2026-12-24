@@ -79,7 +79,13 @@ Device::Device(int index, const std::optional<std::string>& cache_path) {
         throw std::runtime_error("Failed to create Metal command queue");
     }
 
-    cache_ = new PipelineCache(device_, cache_path);
+    try {
+        cache_ = new PipelineCache(device_, cache_path);
+    } catch (...) {  // e.g. no permission to look at cache_path
+        queue_->release();
+        device_->release();
+        throw;
+    }
 }
 
 Device::~Device() {
