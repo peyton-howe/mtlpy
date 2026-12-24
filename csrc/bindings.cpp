@@ -105,10 +105,14 @@ NB_MODULE(_mtlpy, m) {
              nb::arg("queue") = nullptr,
              nb::rv_policy::take_ownership,
              nb::keep_alive<0, 1>(),   // keep Device alive while CommandBuffer is alive
-             nb::keep_alive<0, 2>())   // ...and queue too, if given -- the returned
+             nb::keep_alive<0, 2>(),   // ...and queue too, if given -- the returned
                                        // CommandBuffer's cmd_ is tied to queue's
                                        // MTL::CommandQueue for its whole lifetime,
                                        // same rationale as create_capture_scope's below
+             // Blocks while the queue is at its limit of uncompleted command
+             // buffers, which may need another Python thread to make progress
+             // (e.g. one calling SharedEvent.signal()).
+             nb::call_guard<nb::gil_scoped_release>())
         .def("create_heap", &Device::create_heap,
              nb::arg("size_bytes"), nb::arg("storage_mode"),
              nb::rv_policy::take_ownership,
@@ -347,9 +351,15 @@ NB_MODULE(_mtlpy, m) {
              // MTL::Event natively until the GPU has finished with it, which
              // also covers this wrapper being dropped right after
              // commit(wait=False) -- a Python-side keep_alive wouldn't.
-             nb::arg("event"), nb::arg("value"))
+             nb::arg("event"), nb::arg("value"),
+             // Takes the same lock commit(wait=True) holds in another thread
+             // for the whole GPU round trip: waiting for it with the GIL held
+             // would stop every other thread too, including one the GPU work
+             // itself depends on (e.g. to call SharedEvent.signal()).
+             nb::call_guard<nb::gil_scoped_release>())
         .def("encode_signal_event", &CommandBuffer::encode_signal_event,
-             nb::arg("event"), nb::arg("value"));
+             nb::arg("event"), nb::arg("value"),
+             nb::call_guard<nb::gil_scoped_release>());  // same as above
 
     nb::class_<Pipeline>(m, "Pipeline")
         .def("run", &Pipeline::run,

@@ -261,3 +261,52 @@ with device.command_buffer() as cb:
     add.run([b, one, c], 3, cb=cb, wait_fences=[fence])
 np.testing.assert_allclose(c.contents, [4.0, 4.0, 4.0])
 """, MTL_DEBUG_LAYER="1")
+
+
+def test_blocking_in_command_buffer_calls_releases_the_gil():
+    """command_buffer() blocks while its queue is full, and encoding an event
+    blocks while another thread is in commit(wait=True). If either kept the
+    GIL, the thread below could never signal the event the GPU is waiting for
+    and the work would only end by failing with a GPU timeout."""
+    _run_isolated("""
+import threading, time, mtlpy
+device = mtlpy.Device(cache_path=False)
+
+def signal_soon(event):
+    def signal():
+        time.sleep(0.2)
+        event.signal(1)
+    threading.Thread(target=signal).start()
+
+gate = device.shared_event()
+batches = [device.command_buffer() for _ in range(64)]
+for cb in batches:
+    cb.wait_for_event(gate, 1)
+    cb.commit(wait=False)
+signal_soon(gate)
+device.command_buffer()
+
+gate = device.shared_event()
+cb = device.command_buffer()
+cb.wait_for_event(gate, 1)
+errors = []
+
+def commit():
+    try:
+        cb.commit()
+    except RuntimeError as e:
+        errors.append(e)
+
+committer = threading.Thread(target=commit)
+committer.start()
+time.sleep(0.2)
+signal_soon(gate)
+try:
+    cb.signal_event(gate, 2)
+except RuntimeError:
+    pass  # already committed
+else:
+    raise AssertionError("expected signal_event() after commit() to raise")
+committer.join()
+assert not errors, errors
+""")
