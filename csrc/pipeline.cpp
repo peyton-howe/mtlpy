@@ -38,6 +38,7 @@ Pipeline::Pipeline(MTL::ComputePipelineState* state, MTL::CommandQueue* queue,
     : state_(state), queue_(queue),
       queue_state_(std::move(queue_state)),
       function_name_(std::move(function_name)),
+      error_context_(std::make_shared<const std::string>("Kernel '" + function_name_ + "'")),
       required_buffer_count_(required_buffer_count),
       required_texture_count_(required_texture_count),
       required_sampler_count_(required_sampler_count)
@@ -225,17 +226,21 @@ std::pair<double, double> Pipeline::run(
         bind_resources_and_dispatch(encoder);
         encoder_guard.end();
 
-        const std::string context = "Kernel '" + function_name_ + "'";
         if (!wait) {
             // The caller may drop its Fences as soon as this returns. With
             // wait=true its own references outlive the dispatch instead.
-            // Combined with the async error handler in one completion callback.
-            RetainedObjects fences;
-            for (auto* f : wait_fences)
-                fences.add(f->mtl());
-            for (auto* f : signal_fences)
-                fences.add(f->mtl());
-            queue_state_->commit_async(cmd, context, &fences);
+            // Combined with the async error handler in one completion callback;
+            // skip constructing RetainedObjects altogether when no fences are passed.
+            if (wait_fences.empty() && signal_fences.empty()) {
+                queue_state_->commit_async(cmd, error_context_);
+            } else {
+                RetainedObjects fences;
+                for (auto* f : wait_fences)
+                    fences.add(f->mtl());
+                for (auto* f : signal_fences)
+                    fences.add(f->mtl());
+                queue_state_->commit_async(cmd, error_context_, &fences);
+            }
             return {0.0, 0.0};
         }
 
@@ -245,7 +250,7 @@ std::pair<double, double> Pipeline::run(
         if (prior > 0)
             queue_state_->wait_until_seq(prior);
         queue_state_->throw_if_error();
-        throw_if_command_buffer_error(cmd, context);
+        throw_if_command_buffer_error(cmd, *error_context_);
         return {cmd->GPUStartTime(), cmd->GPUEndTime()};
     } catch (...) {
         // Only meaningful for the batched path (encode() already marks

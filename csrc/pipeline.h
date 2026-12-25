@@ -87,13 +87,14 @@ public:
     uint32_t max_threads_per_threadgroup()  const;
 
 private:
-    MTL::ComputePipelineState*  state_;  // non-owning; owned by PipelineCache
-    MTL::CommandQueue*          queue_;  // non-owning; owned by Device
-    std::shared_ptr<QueueState> queue_state_;
-    std::string                 function_name_;
-    uint32_t                    required_buffer_count_;
-    uint32_t                    required_texture_count_;
-    uint32_t                    required_sampler_count_;
+    MTL::ComputePipelineState*         state_;  // non-owning; owned by PipelineCache
+    MTL::CommandQueue*                 queue_;  // non-owning; owned by Device
+    std::shared_ptr<QueueState>        queue_state_;
+    std::string                        function_name_;
+    std::shared_ptr<const std::string> error_context_;  // precomputed "Kernel '<name>'"
+    uint32_t                           required_buffer_count_;
+    uint32_t                           required_texture_count_;
+    uint32_t                           required_sampler_count_;
 
     MTL::Size compute_threadgroup_size(const std::array<uint32_t, 3>& grid) const;
     MTL::Size validate_threadgroup_size(const std::array<uint32_t, 3>& threadgroup) const;

@@ -162,25 +162,29 @@ void commit(id<MTLCommandBuffer> cmd, bool wait, const char* what,
         } flight_guard{queue_state.get(), ticket.seq};
 
         const uint64_t seq = ticket.seq;
-        std::string context(what);
         std::string injected = std::move(ticket.injected_failure);
         // shared_ptr, not a pointer into Surface/Device: the handler can run
-        // after either is gone.
+        // after either is gone. `what` is always a static literal ("Surface.present").
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             @autoreleasepool {
+                const bool failed = (cb.status == MTLCommandBufferStatusError);
+                const bool has_injected = !injected.empty();
+                retained_event = nil;
+                if (!failed && !has_injected) {
+                    gpu_time->store(cb.GPUEndTime - cb.GPUStartTime, std::memory_order_relaxed);
+                    queue_state->finish_async_ok(seq);
+                    return;
+                }
                 std::string err_msg;
                 try {
-                    if (cb.status == MTLCommandBufferStatusError) {
-                        err_msg = context + " failed: " + ns_error_message(cb.error);
-                    } else if (!injected.empty()) {
-                        err_msg = context + " failed: " + injected;
+                    if (failed) {
+                        err_msg = std::string(what) + " failed: " + ns_error_message(cb.error);
                     } else {
-                        gpu_time->store(cb.GPUEndTime - cb.GPUStartTime, std::memory_order_relaxed);
+                        err_msg = std::string(what) + " failed: " + injected;
                     }
                 } catch (...) {
-                    err_msg = context + " failed: Unknown GPU error";
+                    err_msg = std::string(what) + " failed: Unknown GPU error";
                 }
-                retained_event = nil;
                 queue_state->finish_async(seq, err_msg);
             }
         }];

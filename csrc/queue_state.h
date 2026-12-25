@@ -35,7 +35,11 @@ public:
         std::string injected_failure;  // test-only hook; empty in normal operation
     };
 
-    QueueState() = default;
+    QueueState() {
+        // Metal queues allow up to 64 uncompleted command buffers; reserving
+        // upfront keeps the active sequence buffer allocation-free on the hot path.
+        active_seqs_.reserve(64);
+    }
     QueueState(const QueueState&) = delete;
     QueueState& operator=(const QueueState&) = delete;
 
@@ -81,7 +85,7 @@ public:
     }
 
     // Registers an about-to-be-committed wait=False command buffer as in flight.
-    // Must be paired with either finish_async(ticket.seq, ...) from its
+    // Must be paired with either finish_async_ok/finish_async from its
     // completion handler, or cancel_async(ticket.seq) if commit() is never
     // reached (e.g. an exception is thrown before commit()).
     AsyncTicket begin_async() {
@@ -90,9 +94,12 @@ public:
         active_seqs_.push_back(seq);
         active_count_.fetch_add(1, std::memory_order_release);
         std::string injected;
-        if (!pending_test_failures_.empty()) {
+        if (has_test_failures_.load(std::memory_order_relaxed) &&
+            !pending_test_failures_.empty()) {
             injected = std::move(pending_test_failures_.front());
             pending_test_failures_.pop_front();
+            if (pending_test_failures_.empty())
+                has_test_failures_.store(false, std::memory_order_relaxed);
         }
         return {seq, std::move(injected)};
     }
@@ -102,15 +109,28 @@ public:
         try {
             std::lock_guard<std::mutex> lock(mutex_);
             erase_seq_locked(seq);
-            cv_.notify_all();
+            if (waiters_ > 0)
+                cv_.notify_all();
+        } catch (...) {
+        }
+    }
+
+    // Fast happy-path completion (no error): avoids std::string construction
+    // and only signals cv_ if a thread is actively waiting. Never throws.
+    void finish_async_ok(uint64_t seq) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            erase_seq_locked(seq);
+            if (waiters_ > 0)
+                cv_.notify_all();
         } catch (...) {
         }
     }
 
     // Called from a wait=False command buffer's completion handler (Metal thread,
-    // no GIL). Records the first error if error_msg is non-empty, marks `seq`
-    // finished, and wakes any waiters in synchronize() or wait_until_seq().
-    // Never throws.
+    // no GIL) when an error occurred (or when error_msg may be non-empty).
+    // Records the first error if error_msg is non-empty, marks `seq` finished,
+    // and wakes any waiters in synchronize() or wait_until_seq(). Never throws.
     void finish_async(uint64_t seq, const std::string& error_msg) noexcept {
         try {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -119,13 +139,15 @@ public:
                 has_error_.store(true, std::memory_order_release);
             }
             erase_seq_locked(seq);
-            cv_.notify_all();
+            if (waiters_ > 0)
+                cv_.notify_all();
         } catch (...) {
             // Fallback without allocating so synchronize() can never hang.
             try {
                 std::lock_guard<std::mutex> lock(mutex_);
                 erase_seq_locked(seq);
-                cv_.notify_all();
+                if (waiters_ > 0)
+                    cv_.notify_all();
             } catch (...) {
             }
         }
@@ -133,52 +155,25 @@ public:
 
     // Attaches a single combined completion handler (async error capture +
     // optional RetainedObjects release + in-flight tracking) and commits cmd.
-    // Must be called BEFORE cmd->commit(); if attaching the handler throws,
-    // the in-flight count is undone cleanly.
+    // Overloads avoid per-dispatch std::string construction/copying:
+    //   - const char* for static operation literals (run_blit, empty CommandBuffer)
+    //   - shared_ptr<const std::string> for precomputed Pipeline kernel names
+    //   - std::string for dynamically built multi-kernel CommandBuffer names
+    void commit_async(MTL::CommandBuffer* cmd, const char* static_context,
+                      RetainedObjects* retained = nullptr) {
+        commit_async_impl(cmd, static_context, nullptr, retained);
+    }
+
+    void commit_async(MTL::CommandBuffer* cmd, std::shared_ptr<const std::string> dyn_context,
+                      RetainedObjects* retained = nullptr) {
+        commit_async_impl(cmd, nullptr, std::move(dyn_context), retained);
+    }
+
     void commit_async(MTL::CommandBuffer* cmd, std::string context,
                       RetainedObjects* retained = nullptr) {
-        std::shared_ptr<RetainedObjects> held;
-        if (retained && !retained->empty()) {
-            held = std::make_shared<RetainedObjects>();
-            held->swap(*retained);
-        }
-
-        auto state = shared_from_this();
-        AsyncTicket ticket = begin_async();
-
-        struct FlightGuard {
-            QueueState* state;
-            uint64_t    seq;
-            bool        active = true;
-            ~FlightGuard() {
-                if (active)
-                    state->cancel_async(seq);
-            }
-        } flight_guard{this, ticket.seq};
-
-        const uint64_t seq = ticket.seq;
-        cmd->addCompletedHandler(MTL::HandlerFunction(
-            [state = std::move(state), seq, context = std::move(context),
-             injected = std::move(ticket.injected_failure),
-             held = std::move(held)](MTL::CommandBuffer* cb) {
-                PoolGuard pool;
-                std::string err_msg;
-                try {
-                    if (cb->status() == MTL::CommandBufferStatusError) {
-                        err_msg = command_buffer_error_message(cb, context);
-                    } else if (!injected.empty()) {
-                        err_msg = context + " failed: " + injected;
-                    }
-                } catch (...) {
-                    err_msg = context + " failed: Unknown GPU error";
-                }
-                if (held)
-                    held->clear();
-                state->finish_async(seq, err_msg);
-            }));
-
-        flight_guard.active = false;
-        cmd->commit();
+        commit_async_impl(cmd, nullptr,
+                          std::make_shared<const std::string>(std::move(context)),
+                          retained);
     }
 
     // Returns the highest sequence number currently in flight, or 0 if none.
@@ -189,7 +184,7 @@ public:
         if (active_count_.load(std::memory_order_acquire) == 0)
             return 0;
         std::lock_guard<std::mutex> lock(mutex_);
-        return active_seqs_.empty() ? 0 : active_seqs_.back();
+        return active_empty_locked() ? 0 : active_seqs_.back();
     }
 
     // Blocks until every wait=False completion handler with seq <= target_seq
@@ -199,8 +194,11 @@ public:
         if (target_seq == 0)
             return;
         std::unique_lock<std::mutex> lock(mutex_);
+        if (active_empty_locked() || active_front_locked() > target_seq)
+            return;
+        WaiterGuard wg(waiters_);
         cv_.wait(lock, [&] {
-            return active_seqs_.empty() || active_seqs_.front() > target_seq;
+            return active_empty_locked() || active_front_locked() > target_seq;
         });
     }
 
@@ -212,11 +210,12 @@ public:
         bool drained = true;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            if (!active_seqs_.empty()) {
+            if (!active_empty_locked()) {
                 const uint64_t target = active_seqs_.back();
                 auto pred = [&] {
-                    return active_seqs_.empty() || active_seqs_.front() > target;
+                    return active_empty_locked() || active_front_locked() > target;
                 };
+                WaiterGuard wg(waiters_);
                 if (timeout_ms.has_value()) {
                     drained = cv_.wait_for(
                         lock, std::chrono::milliseconds(*timeout_ms), pred);
@@ -237,7 +236,8 @@ public:
             error_ = message;
             has_error_.store(true, std::memory_order_release);
         }
-        cv_.notify_all();
+        if (waiters_ > 0)
+            cv_.notify_all();
     }
 
     // 2. Arms the next wait=False submission on this queue to report a synthetic
@@ -245,30 +245,138 @@ public:
     void fail_next_async_for_testing(const std::string& reason) {
         std::lock_guard<std::mutex> lock(mutex_);
         pending_test_failures_.push_back(reason);
+        has_test_failures_.store(true, std::memory_order_relaxed);
     }
 
 private:
+    // Single heap payload captured by the completion lambda via shared_ptr
+    // (16 bytes -> fits inside libc++ std::function's 24-byte SBO, avoiding
+    // both std::function's own heap allocation and a second heap copy when
+    // metal-cpp copies the handler into an ObjC block).
+    struct AsyncCompletion {
+        std::shared_ptr<QueueState>        state;
+        uint64_t                           seq = 0;
+        const char*                        static_ctx = nullptr;
+        std::shared_ptr<const std::string> dyn_ctx;
+        std::string                        injected;
+        RetainedObjects                    retained;
+
+        std::string context() const {
+            if (dyn_ctx)
+                return *dyn_ctx;
+            return static_ctx ? std::string(static_ctx) : std::string("GPU execution");
+        }
+    };
+
+    struct WaiterGuard {
+        size_t& waiters;
+        explicit WaiterGuard(size_t& w) : waiters(w) { ++waiters; }
+        ~WaiterGuard() { --waiters; }
+    };
+
+    void commit_async_impl(MTL::CommandBuffer* cmd,
+                           const char* static_context,
+                           std::shared_ptr<const std::string> dyn_context,
+                           RetainedObjects* retained) {
+        auto completion = std::make_shared<AsyncCompletion>();
+        completion->state = shared_from_this();
+        completion->static_ctx = static_context;
+        completion->dyn_ctx = std::move(dyn_context);
+        if (retained && !retained->empty())
+            completion->retained.swap(*retained);
+
+        AsyncTicket ticket = begin_async();
+        completion->seq = ticket.seq;
+        if (!ticket.injected_failure.empty())
+            completion->injected = std::move(ticket.injected_failure);
+
+        struct FlightGuard {
+            QueueState* state;
+            uint64_t    seq;
+            bool        active = true;
+            ~FlightGuard() {
+                if (active)
+                    state->cancel_async(seq);
+            }
+        } flight_guard{this, ticket.seq};
+
+        cmd->addCompletedHandler(MTL::HandlerFunction(
+            [c = std::move(completion)](MTL::CommandBuffer* cb) {
+                const bool failed = (cb->status() == MTL::CommandBufferStatusError);
+                const bool has_injected = !c->injected.empty();
+                // Happy path: cb->status() does not autorelease and there are
+                // no retained Metal objects to release, so skip PoolGuard and
+                // string formatting altogether.
+                if (!failed && !has_injected && c->retained.empty()) {
+                    c->state->finish_async_ok(c->seq);
+                    return;
+                }
+                PoolGuard pool;
+                std::string err_msg;
+                try {
+                    if (failed) {
+                        err_msg = command_buffer_error_message(cb, c->context());
+                    } else if (has_injected) {
+                        err_msg = c->context() + " failed: " + c->injected;
+                    }
+                } catch (...) {
+                    err_msg = c->context() + " failed: Unknown GPU error";
+                }
+                c->retained.clear();
+                c->state->finish_async(c->seq, err_msg);
+            }));
+
+        flight_guard.active = false;
+        cmd->commit();
+    }
+
+    bool active_empty_locked() const noexcept {
+        return active_head_ == active_seqs_.size();
+    }
+
+    uint64_t active_front_locked() const noexcept {
+        return active_seqs_[active_head_];
+    }
+
     void erase_seq_locked(uint64_t seq) noexcept {
-        // Common case: handlers fire in FIFO commit order, so seq is at front().
-        if (!active_seqs_.empty() && active_seqs_.front() == seq) {
-            active_seqs_.pop_front();
+        if (active_empty_locked())
+            return;
+        // Common case: handlers fire in FIFO commit order, so seq is at front.
+        if (active_seqs_[active_head_] == seq) {
+            ++active_head_;
             active_count_.fetch_sub(1, std::memory_order_release);
+            if (active_head_ == active_seqs_.size()) {
+                active_seqs_.clear();
+                active_head_ = 0;
+            } else if (active_head_ >= 64) {
+                active_seqs_.erase(active_seqs_.begin(),
+                                   active_seqs_.begin() + static_cast<std::ptrdiff_t>(active_head_));
+                active_head_ = 0;
+            }
             return;
         }
-        auto it = std::find(active_seqs_.begin(), active_seqs_.end(), seq);
+        auto begin = active_seqs_.begin() + static_cast<std::ptrdiff_t>(active_head_);
+        auto it = std::find(begin, active_seqs_.end(), seq);
         if (it != active_seqs_.end()) {
             active_seqs_.erase(it);
             active_count_.fetch_sub(1, std::memory_order_release);
+            if (active_head_ == active_seqs_.size()) {
+                active_seqs_.clear();
+                active_head_ = 0;
+            }
         }
     }
 
     mutable std::mutex      mutex_;
     std::condition_variable cv_;
+    size_t                  waiters_ = 0;
     uint64_t                next_seq_ = 0;
-    std::deque<uint64_t>    active_seqs_;
+    std::vector<uint64_t>   active_seqs_;
+    size_t                  active_head_ = 0;
     std::atomic<uint64_t>   active_count_{0};
     std::string             error_;
     std::atomic<bool>       has_error_{false};
+    std::atomic<bool>       has_test_failures_{false};
     std::deque<std::string> pending_test_failures_;
 };
 

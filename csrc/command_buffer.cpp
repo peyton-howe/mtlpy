@@ -189,9 +189,12 @@ std::pair<double, double> CommandBuffer::commit(bool wait) {
 
     close_encoder();
 
-    const std::string context = error_context();
     if (!wait) {
-        queue_state_->commit_async(cmd_, context, &retained_);
+        if (kernel_names_.empty()) {
+            queue_state_->commit_async(cmd_, "GPU execution", &retained_);
+        } else {
+            queue_state_->commit_async(cmd_, error_context(), &retained_);
+        }
         return {0.0, 0.0};
     }
 
@@ -202,7 +205,7 @@ std::pair<double, double> CommandBuffer::commit(bool wait) {
     if (prior > 0)
         queue_state_->wait_until_seq(prior);
     queue_state_->throw_if_error();
-    throw_if_command_buffer_error(cmd_, context);
+    throw_if_command_buffer_error(cmd_, error_context());
     return {cmd_->GPUStartTime(), cmd_->GPUEndTime()};
 }
 
