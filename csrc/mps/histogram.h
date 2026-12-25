@@ -38,6 +38,8 @@ public:
                              std::shared_ptr<QueueState> queue_state);
     ~MPSHistogramEqualization();
 
+    size_t required_size(Texture* src) const;
+
     // If histogram_buf is non-null, uses the precomputed histogram starting at
     // offset (32-byte aligned); otherwise computes the histogram of src into a
     // temporary MTLBuffer inside the same command buffer.

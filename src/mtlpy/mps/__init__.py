@@ -83,9 +83,11 @@ class MPSImageOp:
     Reusable across many .run() calls, same "build once, dispatch many" shape
     as Pipeline."""
 
-    def __init__(self, _op, device):
-        self._op     = _op  # _mtlpy.MPSImageOp
-        self._device = device
+    def __init__(self, _op, device, *, _channel_rule: str = "same", _min_dst_width: int = 1):
+        self._op            = _op  # _mtlpy.MPSImageOp
+        self._device        = device
+        self._channel_rule  = _channel_rule
+        self._min_dst_width = _min_dst_width
 
     @property
     def edge_mode(self) -> str:
@@ -107,6 +109,22 @@ class MPSImageOp:
         _check_same_device(self._device, dst, "dst", "MPSImageOp")
         _check_2d_texture(src, "src", need_readable=True)
         _check_2d_texture(dst, "dst", need_writable=True)
+        if src.mtl_ptr == dst.mtl_ptr:
+            raise ValueError("src and dst must be distinct textures (in-place execution is not supported)")
+        if self._channel_rule == "same" and src.channels != dst.channels:
+            raise ValueError(
+                f"src and dst must have the same number of channels, got "
+                f"{src.pixel_format!r} ({src.channels}) and {dst.pixel_format!r} ({dst.channels})"
+            )
+        elif self._channel_rule == "luma_or_same" and dst.channels not in (1, src.channels):
+            raise ValueError(
+                f"dst must be 1-channel or match src's channel count ({src.channels}), got "
+                f"{dst.pixel_format!r} ({dst.channels})"
+            )
+        if dst.width < self._min_dst_width:
+            raise ValueError(
+                f"dst width must be >= {self._min_dst_width}, got {dst.width} (shape {dst.shape})"
+            )
         return self._op.run(src._tex, dst._tex, wait)
 
 
@@ -167,19 +185,40 @@ class MPSHistogramEqualization:
         self._eq     = _eq  # _mtlpy.MPSHistogramEqualization
         self._device = device
 
+    def required_size(self, src: Texture) -> int:
+        """Bytes required in a precomputed histogram Buffer for src."""
+        _check_same_device(self._device, src, "src", "MPSHistogramEqualization")
+        _check_2d_texture(src, "src", need_readable=True)
+        return self._eq.required_size(src._tex)
+
     def run(self, src: Texture, dst: Texture, *, histogram: Buffer | None = None,
             offset: int = 0, wait: bool = True) -> tuple[float, float]:
         """Equalizes src into dst. If histogram is None, computes src's
         histogram into a temporary GPU buffer in the same command buffer; if
-        given, uses the precomputed histogram at offset (32-byte aligned)."""
+        given, uses the precomputed histogram at offset (32-byte aligned, with
+        >= required_size(src) bytes available)."""
         _check_same_device(self._device, src, "src", "MPSHistogramEqualization")
         _check_same_device(self._device, dst, "dst", "MPSHistogramEqualization")
         _check_2d_texture(src, "src", need_readable=True)
         _check_2d_texture(dst, "dst", need_writable=True)
+        if src.mtl_ptr == dst.mtl_ptr:
+            raise ValueError("src and dst must be distinct textures (in-place execution is not supported)")
+        if src.channels != dst.channels:
+            raise ValueError(
+                f"src and dst must have the same number of channels, got "
+                f"{src.pixel_format!r} ({src.channels}) and {dst.pixel_format!r} ({dst.channels})"
+            )
         if histogram is not None:
             _check_same_device(self._device, histogram, "histogram", "MPSHistogramEqualization")
             if offset < 0 or offset % 32 != 0:
                 raise ValueError(f"offset must be a non-negative multiple of 32 bytes, got {offset}")
+            needed = self.required_size(src)
+            have = histogram.size * histogram.dtype.itemsize - offset
+            if have < needed:
+                raise ValueError(
+                    f"histogram has {have} bytes available at offset={offset}, but "
+                    f"histogram_equalization needs {needed} bytes for a {src.shape} source"
+                )
         return self._eq.run(
             src._tex, dst._tex,
             histogram._buf if histogram is not None else None,
@@ -210,6 +249,11 @@ class MPSGuidedFilter:
             raise ValueError(
                 f"guide must be a 4-channel (RGBA) texture for MPSImageGuidedFilter, "
                 f"got {guide.pixel_format!r} ({guide.channels} channel(s))"
+            )
+        if (dst.height, dst.width) != (guide.height, guide.width):
+            raise ValueError(
+                f"dst spatial dimensions {(dst.height, dst.width)} must match "
+                f"guide spatial dimensions {(guide.height, guide.width)}"
             )
         if weights is not None:
             _check_same_device(self._device, weights, "weights", "MPSGuidedFilter")
@@ -334,9 +378,9 @@ class MPSMatrixTopK:
 
         if cols < self.k:
             raise ValueError(f"src last dimension ({cols}) must be >= k ({self.k})")
-        if values.shape != expected_out and values.size != batch_size * rows * self.k:
+        if values.shape != expected_out:
             raise ValueError(f"values shape {values.shape} does not match expected {expected_out}")
-        if indices.shape != expected_out and indices.size != batch_size * rows * self.k:
+        if indices.shape != expected_out:
             raise ValueError(f"indices shape {indices.shape} does not match expected {expected_out}")
 
         return self._op.run(src._buf, values._buf, indices._buf, rows, cols, batch_size, dt, wait)
@@ -371,7 +415,9 @@ class _MPSMatrixSolver:
         _check_same_device(self._device, a, "a", self._name)
         _check_same_device(self._device, b, "b", self._name)
         _check_same_device(self._device, x, "x", self._name)
-        dt = _float_matrix_dtype(a, "a")
+        if np.dtype(a.dtype) != np.dtype(np.float32):
+            raise TypeError(f"{self._name} requires float32 dtype, got {a.dtype}")
+        dt = _MATRIX_DTYPES[np.dtype(np.float32)]
         if np.dtype(b.dtype) != np.dtype(a.dtype) or np.dtype(x.dtype) != np.dtype(a.dtype):
             raise TypeError(
                 f"a, b, and x must share the same dtype, got {a.dtype}, {b.dtype}, {x.dtype}"
@@ -389,19 +435,24 @@ class _MPSMatrixSolver:
 
 
 class MPSMatrixLUSolve(_MPSMatrixSolver):
-    """Solves op(A) * X = B via LU decomposition with partial pivoting in one
-    command buffer without mutating A. Raises RuntimeError if A is singular."""
+    """Solves op(A) * X = B for float32 matrices via LU decomposition with
+    partial pivoting in one command buffer without mutating A. Raises
+    RuntimeError if A is singular when wait=True (with wait=False, the GPU
+    status buffer is not read back and singular matrices may yield NaN/inf
+    without raising)."""
 
 
 class MPSMatrixCholeskySolve(_MPSMatrixSolver):
-    """Solves A * X = B for symmetric positive-definite A via Cholesky
-    factorization in one command buffer without mutating A. Raises
-    RuntimeError if A is not positive definite."""
+    """Solves A * X = B for float32 symmetric positive-definite A via Cholesky
+    factorization in one command buffer without mutating A. Raises RuntimeError
+    if A is not positive definite when wait=True (with wait=False, the GPU
+    status buffer is not read back and non-SPD matrices may yield NaN/inf
+    without raising)."""
 
 
 class MPSMatrixTriangularSolve(_MPSMatrixSolver):
     """Solves op(A) * X = alpha * B (or X * op(A) = alpha * B when right=True)
-    for an upper or lower triangular matrix A."""
+    for a float32 upper or lower triangular matrix A."""
 
 
 # ---------------------------------------------------------------------------
@@ -456,6 +507,7 @@ class MPS:
         return MPSImageOp(
             self._mps.sobel(_normalize_color_transform(color_transform), _resolve_edge_mode(edge_mode)),
             self._device,
+            _channel_rule="luma_or_same",
         )
 
     def laplacian(self, *, bias: float = 0.0, edge_mode: str = "zero") -> MPSImageOp:
@@ -545,6 +597,7 @@ class MPS:
                 _resolve_edge_mode(edge_mode),
             ),
             self._device,
+            _channel_rule="any",
         )
 
     def threshold_binary_inverse(self, threshold_value: float, maximum_value: float, *,
@@ -557,6 +610,7 @@ class MPS:
                 _resolve_edge_mode(edge_mode),
             ),
             self._device,
+            _channel_rule="any",
         )
 
     def threshold_truncate(self, threshold_value: float, *,
@@ -569,6 +623,7 @@ class MPS:
                 _resolve_edge_mode(edge_mode),
             ),
             self._device,
+            _channel_rule="any",
         )
 
     def threshold_to_zero(self, threshold_value: float, *,
@@ -581,6 +636,7 @@ class MPS:
                 _resolve_edge_mode(edge_mode),
             ),
             self._device,
+            _channel_rule="any",
         )
 
     def threshold_to_zero_inverse(self, threshold_value: float, *,
@@ -593,6 +649,7 @@ class MPS:
                 _resolve_edge_mode(edge_mode),
             ),
             self._device,
+            _channel_rule="any",
         )
 
     # -- Resizing & geometry --
@@ -637,12 +694,12 @@ class MPS:
     def statistics_mean_and_variance(self) -> MPSImageOp:
         """Computes per-channel mean and variance into a (1, 2) dst texture:
         dst[0, 0] = mean, dst[0, 1] = variance."""
-        return MPSImageOp(self._mps.statistics_mean_and_variance(), self._device)
+        return MPSImageOp(self._mps.statistics_mean_and_variance(), self._device, _min_dst_width=2)
 
     def statistics_min_and_max(self) -> MPSImageOp:
         """Computes per-channel min and max into a (1, 2) dst texture:
         dst[0, 0] = min, dst[0, 1] = max."""
-        return MPSImageOp(self._mps.statistics_min_and_max(), self._device)
+        return MPSImageOp(self._mps.statistics_min_and_max(), self._device, _min_dst_width=2)
 
     def reduce_row(self, op: str = "sum") -> MPSImageOp:
         """Reduces each row of a (H, W) texture into a (H, 1) texture.
@@ -757,15 +814,18 @@ class MPS:
         return MPSMatrixRandom(raw, dt, self._device)
 
     def lu_solve(self, order: int, nrhs: int = 1, *, transpose: bool = False) -> MPSMatrixLUSolve:
-        """LU factorization + linear solve op(A) * X = B in one command buffer."""
+        """LU factorization + linear solve op(A) * X = B for float32 matrices
+        in one command buffer. Raises RuntimeError on singular A when wait=True
+        (not checked when wait=False)."""
         if order <= 0 or nrhs <= 0:
             raise ValueError(f"order and nrhs must be >= 1, got ({order}, {nrhs})")
         raw = self._mps.lu_solve(order, nrhs, transpose)
         return MPSMatrixLUSolve(raw, order, nrhs, self._device, "MPSMatrixLUSolve")
 
     def cholesky_solve(self, order: int, nrhs: int = 1, *, lower: bool = True) -> MPSMatrixCholeskySolve:
-        """Cholesky factorization + linear solve A * X = B for symmetric
-        positive-definite A in one command buffer."""
+        """Cholesky factorization + linear solve A * X = B for float32
+        symmetric positive-definite A in one command buffer. Raises RuntimeError
+        on non-SPD A when wait=True (not checked when wait=False)."""
         if order <= 0 or nrhs <= 0:
             raise ValueError(f"order and nrhs must be >= 1, got ({order}, {nrhs})")
         raw = self._mps.cholesky_solve(order, nrhs, lower)
@@ -775,7 +835,7 @@ class MPS:
                          transpose: bool = False, unit: bool = False,
                          right: bool = False, alpha: float = 1.0) -> MPSMatrixTriangularSolve:
         """Triangular linear solve op(A) * X = alpha * B (or X * op(A) = alpha * B
-        when right=True)."""
+        when right=True) for float32 matrices."""
         if order <= 0 or nrhs <= 0:
             raise ValueError(f"order and nrhs must be >= 1, got ({order}, {nrhs})")
         raw = self._mps.triangular_solve(order, nrhs, upper, transpose, unit, right, float(alpha))

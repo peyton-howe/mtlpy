@@ -69,6 +69,14 @@ MPSHistogramEqualization::~MPSHistogramEqualization() {
     }
 }
 
+size_t MPSHistogramEqualization::required_size(Texture* src) const {
+    @autoreleasepool {
+        MPSImageHistogram* hist = (__bridge MPSImageHistogram*)hist_kernel_;
+        id<MTLTexture> srcTex = (__bridge id<MTLTexture>)(void*)src->mtl();
+        return [hist histogramSizeForSourceFormat:srcTex.pixelFormat];
+    }
+}
+
 std::pair<double, double> MPSHistogramEqualization::run(
     Texture* src, Texture* dst, Buffer* histogram_buf, size_t offset, bool wait)
 {
@@ -83,12 +91,23 @@ std::pair<double, double> MPSHistogramEqualization::run(
         id<MTLDevice> mtlDevice = (__bridge id<MTLDevice>)(void*)device_;
         id<MTLCommandQueue> mtlQueue = (__bridge id<MTLCommandQueue>)(void*)queue_;
 
+        id<MTLTexture> srcTex = (__bridge id<MTLTexture>)(void*)src->mtl();
+        id<MTLTexture> dstTex = (__bridge id<MTLTexture>)(void*)dst->mtl();
+        const size_t needed = [hist histogramSizeForSourceFormat:srcTex.pixelFormat];
+
+        if (histogram_buf) {
+            const size_t total = histogram_buf->size_bytes();
+            if (offset > total || total - offset < needed) {
+                throw std::invalid_argument(
+                    "MPS histogram_equalization buffer too small: need " + std::to_string(needed) +
+                    " bytes at offset " + std::to_string(offset) +
+                    ", buffer has " + std::to_string(total) + " bytes");
+            }
+        }
+
         id<MTLCommandBuffer> cmd = [mtlQueue commandBuffer];
         if (!cmd)
             throw std::runtime_error("Failed to create Metal command buffer");
-
-        id<MTLTexture> srcTex = (__bridge id<MTLTexture>)(void*)src->mtl();
-        id<MTLTexture> dstTex = (__bridge id<MTLTexture>)(void*)dst->mtl();
 
         id<MTLBuffer> histBuf = nil;
         size_t histOffset = 0;
@@ -96,7 +115,6 @@ std::pair<double, double> MPSHistogramEqualization::run(
             histBuf = (__bridge id<MTLBuffer>)(void*)histogram_buf->mtl();
             histOffset = offset;
         } else {
-            size_t needed = [hist histogramSizeForSourceFormat:srcTex.pixelFormat];
             histBuf = [mtlDevice newBufferWithLength:needed options:MTLResourceStorageModePrivate];
             if (!histBuf)
                 throw std::runtime_error("Failed to allocate temporary histogram buffer");

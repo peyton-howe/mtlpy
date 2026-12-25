@@ -1065,3 +1065,119 @@ def test_mps_new_ops_async_gpu_errors(device):
     assert mm.run(a, b, c, wait=False) == (0.0, 0.0)
     with pytest.raises(GPUError, match="MPS matmul failed: matmul fault"):
         device.synchronize()
+
+
+
+def test_mps_misuse_raises_instead_of_aborting(device):
+    """Inputs that trigger MetalPerformanceShaders C++ assertions (SIGABRT)
+    must be caught upfront as Python ValueError / TypeError."""
+    tex_r = device.empty_texture((16, 16), "r32Float")
+    tex_rgba = device.empty_texture((16, 16), "rgba32Float")
+    tex_r8 = device.empty_texture((16, 16), "r8Unorm")
+    tex_rgba8 = device.empty_texture((16, 16), "rgba8Unorm")
+
+    # 1a. Channel mismatch on same-channel image ops (blur, morphology, integral,
+    #     EDT, transpose, scale, statistics, reductions, histogram_equalization).
+    same_channel_ops = [
+        device.mps.gaussian_blur(1.0),
+        device.mps.box_blur(3, 3),
+        device.mps.tent_blur(3, 3),
+        device.mps.laplacian(),
+        device.mps.convolution(np.ones((3, 3), dtype=np.float32)),
+        device.mps.median(3),
+        device.mps.area_max(3, 3),
+        device.mps.area_min(3, 3),
+        device.mps.dilate(np.zeros((3, 3), dtype=np.float32)),
+        device.mps.erode(np.zeros((3, 3), dtype=np.float32)),
+        device.mps.lanczos_scale(),
+        device.mps.bilinear_scale(),
+        device.mps.integral(),
+        device.mps.integral_of_squares(),
+        device.mps.euclidean_distance_transform(),
+        device.mps.transpose(),
+        device.mps.reduce_row("sum"),
+        device.mps.reduce_column("mean"),
+    ]
+    for op in same_channel_ops:
+        with pytest.raises(ValueError, match="same number of channels"):
+            op.run(tex_rgba, tex_r)
+        with pytest.raises(ValueError, match="same number of channels"):
+            op.run(tex_r, tex_rgba)
+
+    # Sobel allows RGBA -> R (luma) and distinct matching channels,
+    # rejects R -> RGBA and in-place aliasing (src is dst).
+    tex_rgba2 = device.empty_texture((16, 16), "rgba32Float")
+    sobel = device.mps.sobel()
+    sobel.run(tex_rgba, tex_r)
+    sobel.run(tex_rgba, tex_rgba2)
+    with pytest.raises(ValueError, match="1-channel or match"):
+        sobel.run(tex_r, tex_rgba)
+    with pytest.raises(ValueError, match="distinct textures"):
+        sobel.run(tex_rgba, tex_rgba)
+    with pytest.raises(ValueError, match="distinct textures"):
+        device.mps.gaussian_blur(1.0).run(tex_r, tex_r)
+
+    # 1b. Statistics dst too narrow (< 2 pixels wide) or mismatched channels.
+    tex_1x1 = device.empty_texture((1, 1), "r32Float")
+    tex_1x2_r = device.empty_texture((1, 2), "r32Float")
+    for stat_op in (
+        device.mps.statistics_mean_and_variance(),
+        device.mps.statistics_min_and_max(),
+    ):
+        with pytest.raises(ValueError, match="width must be >= 2"):
+            stat_op.run(tex_r, tex_1x1)
+        with pytest.raises(ValueError, match="same number of channels"):
+            stat_op.run(tex_rgba, tex_1x2_r)
+
+    # 1c. Guided filter dst spatial dimensions must match guide (upsampling from
+    #     smaller src is allowed).
+    gf = device.mps.guided_filter(3)
+    tex_r_32 = device.empty_texture((32, 32), "r32Float")
+    tex_rgba_32 = device.empty_texture((32, 32), "rgba32Float")
+    with pytest.raises(ValueError, match="dst spatial dimensions"):
+        gf.run(tex_r_32, tex_rgba_32, tex_r)
+    with pytest.raises(ValueError, match="dst spatial dimensions"):
+        gf.run(tex_r_32, tex_rgba, tex_r_32)
+    # Guided upsampling (16x16 src + 32x32 guide -> 32x32 dst) succeeds.
+    gf.run(tex_r, tex_rgba_32, tex_r_32)
+
+    # 1d. float16 rejected by linear solvers (Apple MPS supports float32 only).
+    a16 = device.empty((4, 4), np.float16)
+    b16 = device.empty((4, 1), np.float16)
+    x16 = device.empty((4, 1), np.float16)
+    for solver in (
+        device.mps.lu_solve(4, 1),
+        device.mps.cholesky_solve(4, 1),
+        device.mps.triangular_solve(4, 1),
+    ):
+        with pytest.raises(TypeError, match="float32"):
+            solver.run(a16, b16, x16)
+
+    # 2. Precomputed histogram buffer validation + channel mismatch in histogram_equalization.
+    tex_r8_dst = device.empty_texture((16, 16), "r8Unorm")
+    eq = device.mps.histogram_equalization(num_bins=256)
+    assert eq.required_size(tex_r8) >= 256 * 4
+    with pytest.raises(ValueError, match="same number of channels"):
+        eq.run(tex_rgba8, tex_r8_dst)
+    with pytest.raises(ValueError, match="distinct textures"):
+        eq.run(tex_r8, tex_r8)
+    small_hist = device.empty(4, np.uint32)
+    with pytest.raises(ValueError, match="bytes available"):
+        eq.run(tex_r8, tex_r8_dst, histogram=small_hist)
+    ok_hist = device.empty(eq.required_size(tex_r8) // 4, np.uint32)
+    with pytest.raises(ValueError, match="bytes available"):
+        eq.run(tex_r8, tex_r8_dst, histogram=ok_hist, offset=4096)
+    with pytest.raises(ValueError, match="32 bytes"):
+        eq.run(tex_r8, tex_r8_dst, histogram=ok_hist, offset=4)
+
+    # 5. Exact output shape required for top_k (not just matching total element count).
+    src_2d = device.empty((4, 32), np.float32)
+    vals_wrong = device.empty((2, 10), np.float32)
+    idxs_ok = device.empty((4, 5), np.uint32)
+    vals_ok = device.empty((4, 5), np.float32)
+    idxs_wrong = device.empty((2, 10), np.uint32)
+    tk = device.mps.top_k(5)
+    with pytest.raises(ValueError, match="values shape"):
+        tk.run(src_2d, vals_wrong, idxs_ok)
+    with pytest.raises(ValueError, match="indices shape"):
+        tk.run(src_2d, vals_ok, idxs_wrong)

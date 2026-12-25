@@ -379,6 +379,8 @@ MPSMatrixLUSolve::~MPSMatrixLUSolve() {
 
 std::pair<double, double> MPSMatrixLUSolve::run(Buffer* a, Buffer* b, Buffer* x,
                                                 uint32_t dtype, bool wait) {
+    if (dtype != mps::DTypeFloat32)
+        throw std::invalid_argument("MPS lu_solve only supports float32 matrices");
     @autoreleasepool {
         queue_state_->throw_if_error();
 
@@ -497,6 +499,8 @@ MPSMatrixCholeskySolve::~MPSMatrixCholeskySolve() {
 
 std::pair<double, double> MPSMatrixCholeskySolve::run(Buffer* a, Buffer* b, Buffer* x,
                                                       uint32_t dtype, bool wait) {
+    if (dtype != mps::DTypeFloat32)
+        throw std::invalid_argument("MPS cholesky_solve only supports float32 matrices");
     @autoreleasepool {
         queue_state_->throw_if_error();
 
@@ -586,6 +590,8 @@ MPSMatrixTriangularSolve::~MPSMatrixTriangularSolve() {
 
 std::pair<double, double> MPSMatrixTriangularSolve::run(Buffer* a, Buffer* b, Buffer* x,
                                                         uint32_t dtype, bool wait) {
+    if (dtype != mps::DTypeFloat32)
+        throw std::invalid_argument("MPS triangular_solve only supports float32 matrices");
     @autoreleasepool {
         queue_state_->throw_if_error();
 

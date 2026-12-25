@@ -588,6 +588,7 @@ NB_MODULE(_mtlpy, m) {
              nb::call_guard<nb::gil_scoped_release>());
 
     nb::class_<MPSHistogramEqualization>(m, "MPSHistogramEqualization")
+        .def("required_size", &MPSHistogramEqualization::required_size, nb::arg("src"))
         .def("run", &MPSHistogramEqualization::run,
              nb::arg("src"), nb::arg("dst"),
              nb::arg("histogram_buf").none() = nullptr,

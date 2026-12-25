@@ -654,10 +654,12 @@ class Device:
 
     @property
     def mps(self) -> MPS:
-        """MetalPerformanceShaders image kernels (gaussian_blur, box_blur,
-        tent_blur, sobel, laplacian, median, area_max, area_min,
-        threshold_binary, convolution, lanczos_scale, bilinear_scale,
-        histogram) -- see mtlpy.mps.MPS."""
+        """MetalPerformanceShaders kernels: image filters (blur, edge,
+        morphology, thresholds, convolution, scaling, integral, distance
+        transform, transpose, statistics, reductions, histogram &
+        equalization, guided filter) and MPSMatrix linear algebra / GPU RNG
+        (matmul, matvec, top_k, random, lu_solve, cholesky_solve,
+        triangular_solve) -- see mtlpy.mps.MPS."""
         return MPS(self)
 
     def surface(self, view_ptr: int, **kwargs) -> Surface:
