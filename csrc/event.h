@@ -1,8 +1,11 @@
 #pragma once
 #include <Metal/Metal.hpp>
 #include <cstdint>
+#include <memory>
 
 namespace mtlpy {
+
+class DeviceQueues;
 
 // Wraps MTL::Event: a GPU-side-only synchronization primitive for ordering
 // work across separate MTL::CommandBuffers (see CommandBuffer::
@@ -58,16 +61,18 @@ private:
 // SharedEventHandle.
 class SharedEvent : public Event {
 public:
-    explicit SharedEvent(MTL::Device* device);
-    SharedEvent(MTL::Device* device, SharedEventHandle* handle);
+    SharedEvent(MTL::Device* device, std::shared_ptr<DeviceQueues> queues);
+    SharedEvent(MTL::Device* device, SharedEventHandle* handle,
+                std::shared_ptr<DeviceQueues> queues);
 
     void     signal(uint64_t value);
     uint64_t signaled_value() const;
 
     // Blocks the calling thread until signaled_value() reaches at least
     // `value`, or timeout_ms elapses. Returns false on timeout, true once
-    // satisfied. Releases the GIL for the whole call (see bindings.cpp) --
-    // same rationale as CommandBuffer::commit(wait=True).
+    // satisfied. Raises GPUError if any queue on the owning Device has an
+    // async GPU error (failed GPU work may never signal the event).
+    // Releases the GIL for the whole call (see bindings.cpp).
     bool wait(uint64_t value, uint64_t timeout_ms);
 
     SharedEventHandle* new_shared_event_handle() const;
@@ -79,6 +84,9 @@ public:
         // MTL::SharedEvent instance.
         return static_cast<MTL::SharedEvent*>(event_);
     }
+
+private:
+    std::shared_ptr<DeviceQueues> queues_;
 };
 
 } // namespace mtlpy

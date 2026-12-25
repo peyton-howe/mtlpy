@@ -167,7 +167,12 @@ class Texture:
         texture (self.is_private == False): a Private-storage texture
         already gets this automatically at creation per Apple's docs, so
         calling this on one is a redundant no-op. Contents must already be
-        populated (upload()/upload_from_buffer()) before calling this."""
+        populated (upload()/upload_from_buffer()) before calling this.
+
+        Error reporting: raises GPUError before submitting if a prior
+        wait=False operation on the Device's default queue failed. With
+        wait=False, any GPU error from this blit is recorded and raised on the
+        next operation or Device.synchronize()."""
         self._device._dev.optimize_texture_for_gpu_access(self._tex, wait)
 
     def copy_to(self, dst: "Texture", wait: bool = True) -> None:
@@ -183,7 +188,12 @@ class Texture:
 
         dst must already exist with the same pixel_format and shape as
         self (create it with Device.empty_texture() first) -- this copies
-        into an existing texture, it doesn't allocate one."""
+        into an existing texture, it doesn't allocate one.
+
+        Error reporting: raises GPUError before submitting if a prior
+        wait=False operation on the Device's default queue failed. With
+        wait=False, any GPU error from this blit is recorded and raised on the
+        next operation or Device.synchronize()."""
         self._check_same_device(dst, "Destination texture")
         if dst.pixel_format != self.pixel_format:
             raise TypeError(

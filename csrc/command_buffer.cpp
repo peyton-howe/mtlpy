@@ -3,11 +3,15 @@
 #include "fence.h"
 #include "metal_error.h"
 #include "pool_guard.h"
+#include "queue_state.h"
+#include <algorithm>
 #include <stdexcept>
 
 namespace mtlpy {
 
-CommandBuffer::CommandBuffer(MTL::CommandQueue* queue) {
+CommandBuffer::CommandBuffer(MTL::CommandQueue* queue, std::shared_ptr<QueueState> queue_state)
+    : queue_state_(std::move(queue_state))
+{
     // Without a pool here, commandBuffer()'s own autoreleased reference
     // (see below) would never be drained on a thread that has none, e.g.
     // Python's main thread: every command buffer would leak, along with
@@ -65,9 +69,11 @@ void CommandBuffer::check_encodable() const {
 }
 
 void CommandBuffer::encode(MTL::ComputePipelineState* state,
+                            const std::string& kernel_name,
                             const std::vector<Fence*>& wait_fences,
                             const std::vector<Fence*>& signal_fences,
                             const std::function<void(MTL::ComputeCommandEncoder*)>& fn) {
+    PoolGuard guard;
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     try {
@@ -94,6 +100,17 @@ void CommandBuffer::encode(MTL::ComputePipelineState* state,
             updated_fences_.insert(f->mtl());
         }
         fn(encoder_);
+        if (!kernel_name.empty() && !kernel_names_truncated_) {
+            if (std::find(kernel_names_.begin(), kernel_names_.end(), kernel_name) ==
+                kernel_names_.end()) {
+                constexpr size_t kMaxRecordedKernelNames = 8;
+                if (kernel_names_.size() < kMaxRecordedKernelNames) {
+                    kernel_names_.push_back(kernel_name);
+                } else {
+                    kernel_names_truncated_ = true;
+                }
+            }
+        }
     } catch (...) {
         failed_ = true;
         throw;
@@ -133,6 +150,28 @@ void CommandBuffer::mark_failed() {
     failed_ = true;
 }
 
+bool CommandBuffer::committed() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return committed_;
+}
+
+std::string CommandBuffer::error_context() const {
+    if (kernel_names_.empty())
+        return "GPU execution";
+    if (kernel_names_.size() == 1 && !kernel_names_truncated_)
+        return "Kernel '" + kernel_names_[0] + "'";
+    std::string ctx = "GPU execution (";
+    for (size_t i = 0; i < kernel_names_.size(); ++i) {
+        if (i > 0)
+            ctx += ", ";
+        ctx += kernel_names_[i];
+    }
+    if (kernel_names_truncated_)
+        ctx += ", ...";
+    ctx += ")";
+    return ctx;
+}
+
 std::pair<double, double> CommandBuffer::commit(bool wait) {
     PoolGuard guard;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -142,20 +181,29 @@ std::pair<double, double> CommandBuffer::commit(bool wait) {
         throw std::runtime_error(
             "Cannot commit: a dispatch encoded into this CommandBuffer failed, so the "
             "batch is incomplete -- create a new CommandBuffer instead");
+
+    // Surface any stored async GPU error on this queue BEFORE committing new work.
+    queue_state_->throw_if_error();
+
     committed_ = true;
 
     close_encoder();
-    if (!wait)
-        retained_.release_when_completed(cmd_);
-    cmd_->commit();
 
-    if (wait) {
-        cmd_->waitUntilCompleted();
-        retained_.clear();
-        throw_if_command_buffer_error(cmd_, "GPU execution");
-        return {cmd_->GPUStartTime(), cmd_->GPUEndTime()};
+    const std::string context = error_context();
+    if (!wait) {
+        queue_state_->commit_async(cmd_, context, &retained_);
+        return {0.0, 0.0};
     }
-    return {0.0, 0.0};
+
+    const uint64_t prior = queue_state_->latest_active_seq();
+    cmd_->commit();
+    cmd_->waitUntilCompleted();
+    retained_.clear();
+    if (prior > 0)
+        queue_state_->wait_until_seq(prior);
+    queue_state_->throw_if_error();
+    throw_if_command_buffer_error(cmd_, context);
+    return {cmd_->GPUStartTime(), cmd_->GPUEndTime()};
 }
 
 } // namespace mtlpy

@@ -1,6 +1,8 @@
 #pragma once
 #include <Metal/Metal.hpp>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -15,6 +17,8 @@ class Sampler;
 class CommandBuffer;
 class Heap;
 class Queue;
+class QueueState;
+class DeviceQueues;
 class Event;
 class SharedEvent;
 class SharedEventHandle;
@@ -182,16 +186,27 @@ public:
     // optimization.
     MTL::Device* mtl() const { return device_; }
 
+    // Blocks until all wait=False work already submitted on this Device's
+    // default queue has completed (or timeout_ms elapses), then raises
+    // GPUError if any failed. Returns true if drained, false on timeout.
+    bool synchronize(std::optional<uint64_t> timeout_ms = std::nullopt);
+
+    std::optional<std::string> take_unreported_error();
+    void inject_error_for_testing(const std::string& message);
+    void fail_next_async_for_testing(const std::string& reason);
+
     // This Device's own default queue -- the one Pipeline::run()'s
     // self-contained dispatch commits to. Surface::present() encodes on it
     // too, so a present is ordered after every dispatch already committed
     // here (same-queue commit order) without any explicit synchronization.
-    MTL::CommandQueue* queue() const { return queue_; }
+    MTL::CommandQueue*          queue() const { return queue_; }
+    std::shared_ptr<QueueState> queue_state() const;
 
 private:
-    MTL::Device*       device_;
-    MTL::CommandQueue* queue_;
-    PipelineCache*     cache_;
+    MTL::Device*                  device_ = nullptr;
+    MTL::CommandQueue*            queue_  = nullptr;
+    PipelineCache*                cache_  = nullptr;
+    std::shared_ptr<DeviceQueues> queues_;
 };
 
 } // namespace mtlpy

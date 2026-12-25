@@ -211,7 +211,13 @@ class Surface:
         wait=True blocks until the GPU has finished drawing (mostly useful
         for tests). wait_for=(event, value) makes the GPU wait for event to
         reach value before reading texture -- needed only when texture was
-        written on a secondary Queue."""
+        written on a secondary Queue.
+
+        Error reporting: raises GPUError before acquiring a drawable or
+        submitting work if an earlier wait=False operation on the Device's
+        default queue failed on the GPU. With wait=False, any GPU error from
+        this present is recorded on the Device's default queue and raised on
+        the next operation or Device.synchronize()."""
         if self._surf is None:
             raise RuntimeError("Surface is closed")
         event, value = (wait_for[0]._event, int(wait_for[1])) if wait_for else (None, 0)

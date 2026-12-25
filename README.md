@@ -150,10 +150,13 @@ into it raises `ValueError` rather than silently doing nothing); see
   [Binary archives](#binary-archives) below.
 - **Async dispatch**: `wait=False` commits work without blocking; Metal
   retires command buffers on a queue in commit order, so a later `wait=True`
-  dispatch that reads the result is enough to synchronize (see
-  `examples/async_dispatch.py`). `Pipeline.run` releases the GIL for the
-  whole call, so other Python threads keep running during the GPU wait
-  instead of being blocked for its full duration.
+  dispatch (or `device.synchronize()`) is enough to synchronize (see
+  `examples/async_dispatch.py`). GPU execution errors from `wait=False`
+  submissions are captured per queue and raised as `mtlpy.GPUError` (a
+  `RuntimeError` subclass) on the next submission, `wait=True` call, or
+  `synchronize()` on that queue. `Pipeline.run` and `synchronize()` release
+  the GIL for the whole call, so other Python threads keep running during the
+  GPU wait instead of being blocked for its full duration.
 - **Batched dispatches**: `Device.command_buffer()` batches multiple
   `Pipeline.run()` calls into one `MTLCommandBuffer` submission instead of
   one per dispatch -- see [Batching dispatches](#batching-dispatches) below.
@@ -173,9 +176,10 @@ into it raises `ValueError` rather than silently doing nothing); see
   a `.gputrace` file openable in Xcode, no attached debugger required -- see
   [GPU frame capture](#gpu-frame-capture) below.
 - **Errors as exceptions**: shader compile failures, missing kernel
-  functions, mismatched buffer counts, mismatched-`Device` operands, and GPU
-  execution errors all raise Python exceptions with a clear message, instead
-  of failing silently or invoking undefined behavior.
+  functions, mismatched buffer counts, and mismatched-`Device` operands raise
+  Python exceptions with a clear message; GPU execution failures (including
+  ones from `wait=False` work) raise `mtlpy.GPUError` (subclassing
+  `RuntimeError`) instead of failing silently or invoking undefined behavior.
 
 ## Building from source
 
@@ -553,10 +557,12 @@ two separate `wait=True` dispatches for a two-pass texture kernel.
 Without a context manager: `cb = device.command_buffer()`, encode dispatches
 into it the same way, then `cb.commit(wait=True)` (the default) or
 `cb.commit(wait=False)` to defer waiting the same way `Pipeline.run(...,
-wait=False)` does — a later `wait=True` dispatch on the same queue still
-guarantees this batch finished first (Metal retires command buffers on a
-queue in commit order). Calling `.commit()` more than once, or encoding into
-a `CommandBuffer` after it's committed, raises `RuntimeError`.
+wait=False)` does — a later `wait=True` dispatch or `device.synchronize()`
+(or `queue.synchronize()` for a secondary queue) still guarantees this batch
+finished first (Metal retires command buffers on a queue in commit order) and
+surfaces any GPU execution error as `mtlpy.GPUError`. Calling `.commit()`
+more than once, or encoding into a `CommandBuffer` after it's committed,
+raises `RuntimeError`.
 
 **`CommandBuffer` vs. a plain `wait=False` chain** (see [Async
 dispatch](#features) above): both avoid stalling between dependent
@@ -607,7 +613,13 @@ Only reachable via the *batched* dispatch path (`Device.command_buffer(queue=q)`
 default queue, regardless of what `Queue`s exist. On its own, a second queue
 just gives you a second independently-scheduled submission stream; the
 primitives below are what let you order specific pieces of work across it
-when you actually need to.
+when you actually need to. Each queue tracks its own `wait=False` work and
+async GPU errors independently: call `device.synchronize(timeout_ms=None)` to
+drain and check the default queue, or `q.synchronize(timeout_ms=None)` for a
+secondary `Queue` (both release the GIL while waiting and raise
+`mtlpy.GPUError` if any prior `wait=False` command buffer failed). If a
+`Device` or `Queue` is garbage collected with an unreported async GPU error,
+it emits a `RuntimeWarning`.
 
 ### `Event` / `SharedEvent`: ordering across queues (and processes)
 
@@ -636,7 +648,9 @@ GPU-side `signal_event()`/`wait_for_event()`, plus a CPU-visible `uint64`
 "signaled value" you can read/set/block on directly from Python:
 `SharedEvent.signal(value)`, `.signaled_value`, and `.wait(value, timeout_ms=5000)`
 (blocks the calling thread, releasing the GIL, until `signaled_value` reaches
-at least `value`, or the timeout elapses -- returns `False` on timeout). That
+at least `value`, or the timeout elapses -- returns `False` on timeout, or
+raises `mtlpy.GPUError` if any queue on the owning `Device` recorded an async
+GPU error while waiting). That
 makes it the tool for CPU<->GPU handoff in either direction: the GPU signals
 something the CPU is waiting on, or the CPU signals something a
 `wait_for_event()`-blocked dispatch is waiting on. `SharedEvent` is strictly
@@ -875,7 +889,10 @@ pytest tests/
   (arithmetic, scalar broadcasting, comparisons, in-place, reductions),
   dtype, and `astype` conversion, plus error handling for mismatched buffer
   sizes/dtypes/devices and wrong kernel argument counts.
-- `test_async.py` — `wait=False` dispatch ordering.
+- `test_async.py` / `test_async_errors.py` — `wait=False` dispatch ordering,
+  async `GPUError` reporting across all submission paths, `Device.synchronize()`
+  / `Queue.synchronize()`, `SharedEvent.wait()` error surfacing, and cleanup
+  warnings.
 - `test_buffer_reuse.py` — in-place `.contents` writes and repeated dispatch
   against the same buffers, without reallocation.
 - `test_shapes.py` — `.shape`, `.reshape()`, `.numpy()`, and `__array__`,

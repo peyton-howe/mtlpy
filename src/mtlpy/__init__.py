@@ -4,6 +4,7 @@ from importlib.metadata import version as _version
 if sys.platform != "darwin":
     raise ImportError("mtlpy requires macOS with Apple Metal support")
 
+from ._mtlpy import GPUError
 from .device import Device, list_devices
 from .binary_archive import BinaryArchive
 from .buffer import Buffer
@@ -22,5 +23,5 @@ __version__ = _version("mtlpy")
 __all__ = [
     "Device", "Buffer", "Heap", "Texture", "Sampler", "StorageMode", "operators",
     "list_devices", "Event", "SharedEvent", "SharedEventHandle", "Fence", "Queue",
-    "BinaryArchive", "Capture", "CaptureScope", "Surface", "Frame",
+    "BinaryArchive", "Capture", "CaptureScope", "Surface", "Frame", "GPUError",
 ]

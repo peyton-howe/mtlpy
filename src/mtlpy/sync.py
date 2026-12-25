@@ -1,4 +1,20 @@
 from __future__ import annotations
+import sys
+import warnings
+
+
+def _warn_unreported_error(err: str, _warn=warnings.warn, _stderr=sys.stderr) -> None:
+    """Emits a RuntimeWarning when a Device or Queue is collected with an
+    unreported async GPU error, falling back to stderr during late interpreter
+    teardown when warnings may no longer be usable."""
+    msg = f"Unreported async GPU error: {err}"
+    try:
+        _warn(msg, RuntimeWarning, stacklevel=2)
+    except Exception:
+        try:
+            _stderr.write(f"mtlpy: {msg}\n")
+        except Exception:
+            pass
 
 
 class Queue:
@@ -12,11 +28,37 @@ class Queue:
     .signal_event). A Pipeline's *self-contained* dispatch (Pipeline.run()
     with no cb=) always targets the Device's own default queue regardless of
     what Queues exist -- there's no way to redirect that path, only the
-    batched (cb=) path is queue-selectable."""
+    batched (cb=) path is queue-selectable.
+
+    Async GPU errors from wait=False commits on this Queue are tracked
+    independently from the Device's default queue (and from other Queues):
+    the first failure is raised as GPUError on the next commit() or
+    synchronize() on this Queue."""
 
     def __init__(self, _queue, device):
         self._queue = _queue  # _mtlpy.Queue
         self._device = device
+
+    def synchronize(self, timeout_ms: int | None = None) -> bool:
+        """Blocks until all wait=False work already submitted on this Queue has
+        completed on the GPU (and its completion handlers have run), then
+        raises GPUError if any command buffer failed. Releases the GIL while
+        waiting so other Python threads keep running.
+
+        timeout_ms (default None) caps how long to wait in milliseconds.
+        Returns True if all prior work completed before the timeout, False on
+        timeout (still raising GPUError if an error was already recorded)."""
+        if timeout_ms is not None and timeout_ms < 0:
+            raise ValueError(f"timeout_ms must be >= 0, got {timeout_ms}")
+        return self._queue.synchronize(timeout_ms)
+
+    def __del__(self) -> None:
+        q = getattr(self, "_queue", None)
+        if q is None:
+            return
+        err = q._take_unreported_error()
+        if err is not None:
+            _warn_unreported_error(err)
 
 
 class Fence:
@@ -121,7 +163,9 @@ class SharedEvent(Event):
     def wait(self, value: int, timeout_ms: int = 5000) -> bool:
         """Blocks the calling Python thread until signaled_value reaches at
         least value, or timeout_ms elapses. Returns False on timeout, True
-        once satisfied. Releases the GIL for the whole call, same as
+        once satisfied. Raises GPUError if any queue on the owning Device has
+        an unreported async GPU error (since failed GPU work may never signal
+        this event). Releases the GIL for the whole call, same as
         CommandBuffer.commit(wait=True) -- other Python threads keep running
         while this one blocks."""
         return self._event.wait(value, timeout_ms)
