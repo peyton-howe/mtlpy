@@ -39,6 +39,8 @@ nanobind_add_module(_mtlpy
     csrc/mps/kernels.mm
     csrc/mps/image_op.mm
     csrc/mps/histogram.mm
+    csrc/mps/guided_filter.mm
+    csrc/mps/matrix.mm
     csrc/bindings.cpp
 )
 
@@ -64,6 +66,8 @@ set_source_files_properties(
     csrc/mps/kernels.mm
     csrc/mps/image_op.mm
     csrc/mps/histogram.mm
+    csrc/mps/guided_filter.mm
+    csrc/mps/matrix.mm
     PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
 )
 

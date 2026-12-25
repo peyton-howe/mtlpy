@@ -42,6 +42,9 @@ public:
     // (0, 0) otherwise.
     std::pair<double, double> run(Texture* src, Texture* dst, bool wait);
 
+    uint32_t edge_mode() const;
+    void     set_edge_mode(uint32_t mode);
+
 private:
     void*                       kernel_;       // MPSUnaryImageKernel* (any subclass), +1 owned via CFBridgingRetain
     MTL::CommandQueue*          queue_;        // non-owning; owned by Device (same convention as Pipeline::queue_)

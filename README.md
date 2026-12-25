@@ -167,11 +167,12 @@ into it raises `ValueError` rather than silently doing nothing); see
   for same-queue producer/consumer ordering between `Pipeline.run()`
   dispatches -- see [Advanced synchronization](#advanced-synchronization)
   below.
-- **MetalPerformanceShaders image kernels**: `device.mps` exposes Apple's
-  tuned GPU image filters (`gaussian_blur`, `box_blur`, `tent_blur`, `sobel`,
-  `laplacian`, `median`, `area_max`, `area_min`, `threshold_binary`,
-  `convolution`, `lanczos_scale`, `bilinear_scale`, and `histogram`) without
-  writing custom MSL -- see
+- **MetalPerformanceShaders (`Device.mps`)**: Apple's tuned GPU image filters
+  (blurs, edge detection, morphology, thresholds, convolutions, scaling,
+  integral images, distance transforms, statistics, row/column reductions,
+  histograms & equalization, guided filtering) and `MPSMatrix` linear algebra /
+  RNG (`matmul`, `matvec`, `lu_solve`, `cholesky_solve`, `triangular_solve`,
+  `top_k`, `random`) -- see
   [MetalPerformanceShaders (`Device.mps`)](#metalperformanceshaders-devicemps)
   below.
 - **Multi-GPU support**: `mtlpy.list_devices()` lists every Metal-capable GPU
@@ -792,9 +793,9 @@ Without the example widget: `device.surface(int(widget.winId()))` takes any
 
 ## MetalPerformanceShaders (`Device.mps`)
 
-`device.mps` wraps Apple's tuned `MetalPerformanceShaders` image kernels so
-common image-processing operations don't need hand-written MSL or manual
-threadgroup sizing:
+`device.mps` wraps Apple's tuned `MetalPerformanceShaders` image and matrix
+kernels so common image-processing and linear-algebra operations don't need
+hand-written MSL or manual threadgroup sizing:
 
 ```python
 import numpy as np
@@ -804,32 +805,50 @@ device = mtlpy.Device()
 src = device.texture(img, "r32Float")
 dst = device.empty_texture(img.shape, "r32Float")
 
-blur = device.mps.gaussian_blur(sigma=2.0)
+# Image filtering (edge_mode="clamp" avoids zero-padded border darkening)
+blur = device.mps.gaussian_blur(sigma=2.0, edge_mode="clamp")
 blur.run(src, dst)                    # wait=True by default; returns (gpu_start, gpu_end)
 
 small = device.empty_texture((240, 320), "r32Float")
-device.mps.lanczos_scale().run(src, small)
+device.mps.lanczos_scale(edge_mode="clamp").run(src, small)
 
 hist = device.mps.histogram(num_bins=256)
 counts = hist.compute(device.texture(u8_img, "r8Unorm"))  # (channels, 256) uint32
+
+# Zero-copy MPSMatrix GEMM on Buffers (float32 / float16, 2D or 3D batched)
+a = device.buffer(np.random.randn(256, 128).astype(np.float32))
+b = device.buffer(np.random.randn(128, 64).astype(np.float32))
+c = device.empty((256, 64), np.float32)
+device.mps.matmul(256, 64, 128).run(a, b, c)
 ```
 
 Available factories on `device.mps`:
 
 - **Blur & smoothing**: `gaussian_blur(sigma)`, `box_blur(w, h)`,
-  `tent_blur(w, h)`
-- **Edge & detail**: `sobel()`, `laplacian()`, `convolution(weights)`
+  `tent_blur(w, h)` (all accept `edge_mode="zero" | "clamp"`, also writable on `op.edge_mode`)
+- **Edge, detail & stencils**: `sobel(color_transform=None)`,
+  `laplacian(bias=0.0)`, `convolution(weights, bias=0.0)`
 - **Morphology & nonlinear**: `median(diameter)` (`<= 8` bits/channel),
-  `area_max(w, h)`, `area_min(w, h)`, `threshold_binary(threshold, max_val)`
-- **Resizing**: `lanczos_scale()`, `bilinear_scale()` (`dst` size determines
-  the output dimensions)
-- **Histograms**: `histogram(num_bins=256, min_value=..., max_value=..., include_alpha=False)`
-  returning an `MPSHistogram` with `.required_size(src)`, `.run(src, buf, offset=0, wait=True)`,
-  and `.compute(src)`
+  `area_max(w, h)`, `area_min(w, h)`, `dilate(values)`, `erode(values)`,
+  `guided_filter(diameter, epsilon=1e-3)`
+- **Thresholds**: `threshold_binary`, `threshold_binary_inverse`,
+  `threshold_truncate`, `threshold_to_zero`, `threshold_to_zero_inverse`
+  (all accept optional 3-float `color_transform`)
+- **Resizing & geometry**: `lanczos_scale()`, `bilinear_scale()`, `transpose()`
+- **Integral, distance & statistics**: `integral()`, `integral_of_squares()`,
+  `euclidean_distance_transform(search_limit_radius=None)`,
+  `statistics_mean_and_variance()`, `statistics_min_and_max()`,
+  `reduce_row(op="sum")`, `reduce_column(op="sum")` (`op` in `sum`/`mean`/`min`/`max`)
+- **Histograms**: `histogram(...)` (`MPSHistogram` with `.required_size()`,
+  `.run()`, `.compute()`) and `histogram_equalization(...)`
+- **Linear algebra & RNG (`Buffer` → `Buffer`)**: `matmul(M, N, K, ...)`,
+  `matvec(rows, cols, ...)`, `lu_solve(order, nrhs=1, ...)`,
+  `cholesky_solve(order, nrhs=1, ...)`, `triangular_solve(order, nrhs=1, ...)`,
+  `top_k(k)` (`1 <= k <= 16`), and `random(distribution="uniform"|"normal"|"default", ...)`
 
-Each factory returns a reusable `MPSImageOp` (or `MPSHistogram`) that runs on
-the `Device`'s default queue, releases the GIL during `run()`, and participates
-in `Device.synchronize()` and async `mtlpy.GPUError` reporting when called with
+Each factory returns a reusable GPU op that runs on the `Device`'s default
+queue, releases the GIL during `run()`, and participates in
+`Device.synchronize()` and async `mtlpy.GPUError` reporting when called with
 `wait=False`.
 
 ## Binary archives
