@@ -16,6 +16,9 @@
 #include "fence.h"
 #include "heap.h"
 #include "metal_error.h"
+#include "mps/factory.h"
+#include "mps/histogram.h"
+#include "mps/image_op.h"
 #include "pipeline.h"
 #include "queue.h"
 #include "sampler.h"
@@ -155,7 +158,10 @@ NB_MODULE(_mtlpy, m) {
              nb::arg("linear_filter"), nb::arg("colorspace"), nb::arg("edr"),
              nb::arg("display_sync"), nb::arg("max_drawables"),
              nb::rv_policy::take_ownership,
-             nb::keep_alive<0, 1>());  // keep Device alive while Surface is alive
+             nb::keep_alive<0, 1>())   // keep Device alive while Surface is alive
+        .def("mps", &Device::mps,
+             nb::rv_policy::take_ownership,
+             nb::keep_alive<0, 1>());  // keep Device alive while MPSImageFactory is alive
 
     nb::class_<Buffer>(m, "Buffer")
         .def_prop_ro("data_ptr", [](const Buffer& b) {
@@ -441,4 +447,53 @@ NB_MODULE(_mtlpy, m) {
         .def_prop_ro("height",       &Frame::height)
         .def_prop_ro("pixel_format", &Frame::pixel_format)
         .def_prop_ro("presented",    &Frame::presented);
+
+    nb::class_<MPSImageFactory>(m, "MPSImageFactory")
+        .def("gaussian_blur", &MPSImageFactory::gaussian_blur,
+             nb::arg("sigma"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("box_blur", &MPSImageFactory::box_blur,
+             nb::arg("kernel_width"), nb::arg("kernel_height"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("tent_blur", &MPSImageFactory::tent_blur,
+             nb::arg("kernel_width"), nb::arg("kernel_height"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("sobel", &MPSImageFactory::sobel,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("laplacian", &MPSImageFactory::laplacian,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("median", &MPSImageFactory::median,
+             nb::arg("kernel_diameter"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("area_max", &MPSImageFactory::area_max,
+             nb::arg("kernel_width"), nb::arg("kernel_height"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("area_min", &MPSImageFactory::area_min,
+             nb::arg("kernel_width"), nb::arg("kernel_height"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("threshold_binary", &MPSImageFactory::threshold_binary,
+             nb::arg("threshold_value"), nb::arg("maximum_value"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("convolution", &MPSImageFactory::convolution,
+             nb::arg("kernel_width"), nb::arg("kernel_height"), nb::arg("weights"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("lanczos_scale", &MPSImageFactory::lanczos_scale,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("bilinear_scale", &MPSImageFactory::bilinear_scale,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("histogram", &MPSImageFactory::histogram,
+             nb::arg("num_bins"), nb::arg("include_alpha"),
+             nb::arg("min_value"), nb::arg("max_value"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>());
+
+    nb::class_<MPSImageOp>(m, "MPSImageOp")
+        .def("run", &MPSImageOp::run,
+             nb::arg("src"), nb::arg("dst"), nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSHistogram>(m, "MPSHistogram")
+        .def("required_size", &MPSHistogram::required_size, nb::arg("src"))
+        .def("run", &MPSHistogram::run,
+             nb::arg("src"), nb::arg("dst"), nb::arg("offset") = 0, nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
 }

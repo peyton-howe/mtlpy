@@ -167,6 +167,13 @@ into it raises `ValueError` rather than silently doing nothing); see
   for same-queue producer/consumer ordering between `Pipeline.run()`
   dispatches -- see [Advanced synchronization](#advanced-synchronization)
   below.
+- **MetalPerformanceShaders image kernels**: `device.mps` exposes Apple's
+  tuned GPU image filters (`gaussian_blur`, `box_blur`, `tent_blur`, `sobel`,
+  `laplacian`, `median`, `area_max`, `area_min`, `threshold_binary`,
+  `convolution`, `lanczos_scale`, `bilinear_scale`, and `histogram`) without
+  writing custom MSL -- see
+  [MetalPerformanceShaders (`Device.mps`)](#metalperformanceshaders-devicemps)
+  below.
 - **Multi-GPU support**: `mtlpy.list_devices()` lists every Metal-capable GPU
   on the machine; `mtlpy.Device(index=...)` selects one (the default targets
   the system default GPU).
@@ -783,6 +790,48 @@ Without the example widget: `device.surface(int(widget.winId()))` takes any
   corner) shown through both paths, for checking orientation and channel
   order by eye.
 
+## MetalPerformanceShaders (`Device.mps`)
+
+`device.mps` wraps Apple's tuned `MetalPerformanceShaders` image kernels so
+common image-processing operations don't need hand-written MSL or manual
+threadgroup sizing:
+
+```python
+import numpy as np
+import mtlpy
+
+device = mtlpy.Device()
+src = device.texture(img, "r32Float")
+dst = device.empty_texture(img.shape, "r32Float")
+
+blur = device.mps.gaussian_blur(sigma=2.0)
+blur.run(src, dst)                    # wait=True by default; returns (gpu_start, gpu_end)
+
+small = device.empty_texture((240, 320), "r32Float")
+device.mps.lanczos_scale().run(src, small)
+
+hist = device.mps.histogram(num_bins=256)
+counts = hist.compute(device.texture(u8_img, "r8Unorm"))  # (channels, 256) uint32
+```
+
+Available factories on `device.mps`:
+
+- **Blur & smoothing**: `gaussian_blur(sigma)`, `box_blur(w, h)`,
+  `tent_blur(w, h)`
+- **Edge & detail**: `sobel()`, `laplacian()`, `convolution(weights)`
+- **Morphology & nonlinear**: `median(diameter)` (`<= 8` bits/channel),
+  `area_max(w, h)`, `area_min(w, h)`, `threshold_binary(threshold, max_val)`
+- **Resizing**: `lanczos_scale()`, `bilinear_scale()` (`dst` size determines
+  the output dimensions)
+- **Histograms**: `histogram(num_bins=256, min_value=..., max_value=..., include_alpha=False)`
+  returning an `MPSHistogram` with `.required_size(src)`, `.run(src, buf, offset=0, wait=True)`,
+  and `.compute(src)`
+
+Each factory returns a reusable `MPSImageOp` (or `MPSHistogram`) that runs on
+the `Device`'s default queue, releases the GIL during `run()`, and participates
+in `Device.synchronize()` and async `mtlpy.GPUError` reporting when called with
+`wait=False`.
+
 ## Binary archives
 
 Every `Device` already compiles-once-and-reuses identical (source, function
@@ -900,6 +949,9 @@ pytest tests/
 - `test_texture.py` — texture creation/shape across pixel formats and
   dimensionalities, upload/download roundtrips, a read-write compute kernel,
   and a sampling kernel (multi-texture + sampler binding).
+- `test_mps.py` — `Device.mps` image kernels (blur, edge, morphology,
+  threshold, custom convolution, bilinear/Lanczos scaling, histograms),
+  validation, cross-device checks, lifecycle, and async `GPUError` integration.
 - `test_stability.py` — repeated-dispatch and object-lifetime stress tests
   (regression coverage for the Metal object-ownership rules in `csrc/`),
   plus multi-threaded dispatch/compilation tests (`Pipeline.run` releases

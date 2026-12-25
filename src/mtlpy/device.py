@@ -4,6 +4,7 @@ from .binary_archive import BinaryArchive
 from .buffer import Buffer
 from .capture import Capture, CaptureScope
 from .heap import Heap
+from .mps import MPS
 from .pipeline import CommandBuffer, Pipeline
 from .sync import Event, Fence, Queue, SharedEvent, SharedEventHandle, _warn_unreported_error
 from .surface import Surface
@@ -650,6 +651,14 @@ class Device:
     @property
     def max_threads_per_threadgroup(self) -> int:
         return self._dev.max_threads_per_threadgroup()
+
+    @property
+    def mps(self) -> MPS:
+        """MetalPerformanceShaders image kernels (gaussian_blur, box_blur,
+        tent_blur, sobel, laplacian, median, area_max, area_min,
+        threshold_binary, convolution, lanczos_scale, bilinear_scale,
+        histogram) -- see mtlpy.mps.MPS."""
+        return MPS(self)
 
     def surface(self, view_ptr: int, **kwargs) -> Surface:
         """A Surface displaying this Device's Textures in the NSView at

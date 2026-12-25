@@ -25,6 +25,7 @@ class SharedEventHandle;
 class Fence;
 class BinaryArchive;
 class CaptureScope;
+class MPSImageFactory;
 
 class Device {
 public:
@@ -173,6 +174,9 @@ public:
     // CaptureScope's class doc comment. queue (default nullptr) scopes it
     // to a secondary Queue instead of this Device's own default queue.
     CaptureScope* create_capture_scope(const std::optional<std::string>& label, Queue* queue = nullptr);
+
+    // Entry point for MetalPerformanceShaders image kernels (Device.mps).
+    MPSImageFactory* mps();
 
     static std::vector<std::string> available_device_names();
 
