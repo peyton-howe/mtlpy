@@ -118,7 +118,8 @@ def test_repeated_run_does_not_accumulate_references(device):
                 pipeline.run([a, b, out], 4, cb=cb, signal_fences=[fence])
         pipeline.run([a, b, out], 4, wait_fences=[fence])
 
-    assert sys.getrefcount(fence._fence) == refs_before
+    refs_after = sys.getrefcount(fence._fence)
+    assert refs_after == refs_before
     assert lists_alive() - lists_before < 20  # was 2 per run() call: 410
 
 
@@ -170,6 +171,7 @@ def test_inline_fences_released_after_waited_dispatch(device):
     cb = device.command_buffer()
     pipeline.run([a, b, out], 4, cb=cb, signal_fences=[_inline_fence(device, refs)])
     cb.commit()
+    del cb
     gc.collect()
 
     assert all(ref.released_within() for ref in refs)

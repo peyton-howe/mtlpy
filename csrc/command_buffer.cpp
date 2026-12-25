@@ -144,8 +144,7 @@ std::pair<double, double> CommandBuffer::commit(bool wait) {
             "batch is incomplete -- create a new CommandBuffer instead");
     committed_ = true;
 
-    if (encoder_)
-        encoder_->endEncoding();
+    close_encoder();
     if (!wait)
         retained_.release_when_completed(cmd_);
     cmd_->commit();
