@@ -4,6 +4,7 @@
 #include "fence.h"
 #include "metal_error.h"
 #include "pool_guard.h"
+#include "queue_state.h"
 #include "retained_objects.h"
 #include "sampler.h"
 #include "texture.h"
@@ -30,9 +31,14 @@ struct EncoderEndGuard {
 } // namespace
 
 Pipeline::Pipeline(MTL::ComputePipelineState* state, MTL::CommandQueue* queue,
+                    std::shared_ptr<QueueState> queue_state,
+                    std::string function_name,
                     uint32_t required_buffer_count, uint32_t required_texture_count,
                     uint32_t required_sampler_count)
     : state_(state), queue_(queue),
+      queue_state_(std::move(queue_state)),
+      function_name_(std::move(function_name)),
+      error_context_(std::make_shared<const std::string>("Kernel '" + function_name_ + "'")),
       required_buffer_count_(required_buffer_count),
       required_texture_count_(required_texture_count),
       required_sampler_count_(required_sampler_count)
@@ -193,9 +199,13 @@ std::pair<double, double> Pipeline::run(
             // setTexture retain the resources for us, same guarantee the
             // self-contained path below relies on for wait=false. Fences
             // have no such documented guarantee, so encode() retains them.
-            external_cb->encode(state_, wait_fences, signal_fences, bind_resources_and_dispatch);
+            external_cb->encode(state_, function_name_, wait_fences, signal_fences, bind_resources_and_dispatch);
             return {0.0, 0.0};
         }
+
+        // Surface any stored async GPU error on this queue BEFORE submitting
+        // new work (whether wait is true or false).
+        queue_state_->throw_if_error();
 
         // Must retain references: with wait=False the caller can drop its
         // last Python reference to an input/output Buffer (e.g. reassigning
@@ -219,21 +229,29 @@ std::pair<double, double> Pipeline::run(
         if (!wait) {
             // The caller may drop its Fences as soon as this returns. With
             // wait=true its own references outlive the dispatch instead.
-            RetainedObjects fences;
-            for (auto* f : wait_fences)
-                fences.add(f->mtl());
-            for (auto* f : signal_fences)
-                fences.add(f->mtl());
-            fences.release_when_completed(cmd);
+            // Combined with the async error handler in one completion callback;
+            // skip constructing RetainedObjects altogether when no fences are passed.
+            if (wait_fences.empty() && signal_fences.empty()) {
+                queue_state_->commit_async(cmd, error_context_);
+            } else {
+                RetainedObjects fences;
+                for (auto* f : wait_fences)
+                    fences.add(f->mtl());
+                for (auto* f : signal_fences)
+                    fences.add(f->mtl());
+                queue_state_->commit_async(cmd, error_context_, &fences);
+            }
+            return {0.0, 0.0};
         }
-        cmd->commit();
 
-        if (wait) {
-            cmd->waitUntilCompleted();
-            throw_if_command_buffer_error(cmd, "GPU execution");
-            return {cmd->GPUStartTime(), cmd->GPUEndTime()};
-        }
-        return {0.0, 0.0};
+        const uint64_t prior = queue_state_->latest_active_seq();
+        cmd->commit();
+        cmd->waitUntilCompleted();
+        if (prior > 0)
+            queue_state_->wait_until_seq(prior);
+        queue_state_->throw_if_error();
+        throw_if_command_buffer_error(cmd, *error_context_);
+        return {cmd->GPUStartTime(), cmd->GPUEndTime()};
     } catch (...) {
         // Only meaningful for the batched path (encode() already marks
         // external_cb failed itself if the exception came from inside it --

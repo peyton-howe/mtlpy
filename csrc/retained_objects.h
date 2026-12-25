@@ -21,7 +21,25 @@ public:
     RetainedObjects() = default;
     RetainedObjects(const RetainedObjects&) = delete;
     RetainedObjects& operator=(const RetainedObjects&) = delete;
+    RetainedObjects(RetainedObjects&& other) noexcept
+        : objects_(std::move(other.objects_)) {
+        other.objects_.clear();
+    }
+    RetainedObjects& operator=(RetainedObjects&& other) noexcept {
+        if (this != &other) {
+            clear();
+            objects_ = std::move(other.objects_);
+            other.objects_.clear();
+        }
+        return *this;
+    }
     ~RetainedObjects() { clear(); }
+
+    bool empty() const noexcept { return objects_.empty(); }
+
+    void swap(RetainedObjects& other) noexcept {
+        objects_.swap(other.objects_);
+    }
 
     void add(NS::Object* object) {
         if (objects_.insert(object).second)

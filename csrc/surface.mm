@@ -7,6 +7,8 @@
 #include "surface.h"
 #include "device.h"
 #include "event.h"
+#include "metal_error.h"
+#include "queue_state.h"
 #include "texture.h"
 #include <atomic>
 #include <mutex>
@@ -142,24 +144,64 @@ std::string ns_error_message(NSError* err) {
 }
 
 void commit(id<MTLCommandBuffer> cmd, bool wait, const char* what,
-            std::shared_ptr<std::atomic<double>> gpu_time, Event* wait_event) {
-    // Encoded event waits do not retain the event. Keep a strong reference
-    // in the completion block even when the Python caller drops its event.
-    __block id<MTLEvent> retained_event = wait_event ? (__bridge id<MTLEvent>)wait_event->mtl() : nil;
-    // shared_ptr, not a pointer into Surface: the handler can run after
-    // the Surface is gone.
-    [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        gpu_time->store(cb.GPUEndTime - cb.GPUStartTime, std::memory_order_relaxed);
-        retained_event = nil;
-    }];
-    [cmd commit];
-    if (wait) {
-        [cmd waitUntilCompleted];
-        if (cmd.status == MTLCommandBufferStatusError)
-            throw std::runtime_error(std::string(what) + ": GPU error: " + ns_error_message(cmd.error));
-        // Completion handlers may still be pending when the wait returns.
-        gpu_time->store(cmd.GPUEndTime - cmd.GPUStartTime, std::memory_order_relaxed);
+            std::shared_ptr<std::atomic<double>> gpu_time,
+            std::shared_ptr<QueueState> queue_state, Event* wait_event) {
+    if (!wait) {
+        // Encoded event waits do not retain the event. Keep a strong reference
+        // in the completion block even when the Python caller drops its event.
+        __block id<MTLEvent> retained_event = wait_event ? (__bridge id<MTLEvent>)wait_event->mtl() : nil;
+        auto ticket = queue_state->begin_async();
+        struct FlightGuard {
+            QueueState* state;
+            uint64_t    seq;
+            bool        active = true;
+            ~FlightGuard() {
+                if (active)
+                    state->cancel_async(seq);
+            }
+        } flight_guard{queue_state.get(), ticket.seq};
+
+        const uint64_t seq = ticket.seq;
+        std::string injected = std::move(ticket.injected_failure);
+        // shared_ptr, not a pointer into Surface/Device: the handler can run
+        // after either is gone. `what` is always a static literal ("Surface.present").
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            @autoreleasepool {
+                const bool failed = (cb.status == MTLCommandBufferStatusError);
+                const bool has_injected = !injected.empty();
+                retained_event = nil;
+                if (!failed && !has_injected) {
+                    gpu_time->store(cb.GPUEndTime - cb.GPUStartTime, std::memory_order_relaxed);
+                    queue_state->finish_async_ok(seq);
+                    return;
+                }
+                std::string err_msg;
+                try {
+                    if (failed) {
+                        err_msg = std::string(what) + " failed: " + ns_error_message(cb.error);
+                    } else {
+                        err_msg = std::string(what) + " failed: " + injected;
+                    }
+                } catch (...) {
+                    err_msg = std::string(what) + " failed: Unknown GPU error";
+                }
+                queue_state->finish_async(seq, err_msg);
+            }
+        }];
+        flight_guard.active = false;
+        [cmd commit];
+        return;
     }
+
+    const uint64_t prior = queue_state->latest_active_seq();
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (prior > 0)
+        queue_state->wait_until_seq(prior);
+    queue_state->throw_if_error();
+    if (cmd.status == MTLCommandBufferStatusError)
+        throw GPUError(std::string(what) + " failed: " + ns_error_message(cmd.error));
+    gpu_time->store(cmd.GPUEndTime - cmd.GPUStartTime, std::memory_order_relaxed);
 }
 
 // The view's size in backing pixels -- what a 1:1 zero-copy frame should be.
@@ -384,6 +426,9 @@ bool Surface::present(Texture* src, bool wait, Event* wait_event, uint64_t wait_
                 "Surface.present: integer textures can't be displayed directly -- "
                 "convert to a normalized or float format first");
 
+        auto queue_state = device_->queue_state();
+        queue_state->throw_if_error();
+
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)device_->queue();
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         if (!cmd)
@@ -418,7 +463,7 @@ bool Surface::present(Texture* src, bool wait, Event* wait_event, uint64_t wait_
         [enc endEncoding];
 
         [cmd presentDrawable:drawable];
-        commit(cmd, wait, "Surface.present", impl_->gpu_time, wait_event);
+        commit(cmd, wait, "Surface.present", impl_->gpu_time, std::move(queue_state), wait_event);
         return true;
     }
 }
@@ -476,6 +521,9 @@ void Surface::present_frame(Frame* frame, bool wait, Event* wait_event, uint64_t
         throw std::runtime_error("Surface.present: frame was already presented");
 
     @autoreleasepool {
+        auto queue_state = device_->queue_state();
+        queue_state->throw_if_error();
+
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)device_->queue();
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         if (!cmd)
@@ -484,7 +532,7 @@ void Surface::present_frame(Frame* frame, bool wait, Event* wait_event, uint64_t
             [cmd encodeWaitForEvent:(__bridge id<MTLEvent>)wait_event->mtl() value:wait_value];
         [cmd presentDrawable:frame->impl_->drawable];
         frame->impl_->presented = true;
-        commit(cmd, wait, "Surface.present", impl_->gpu_time, wait_event);
+        commit(cmd, wait, "Surface.present", impl_->gpu_time, std::move(queue_state), wait_event);
     }
 }
 

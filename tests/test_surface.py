@@ -492,3 +492,29 @@ def test_zero_copy_frame_layout(widget, device):
     assert px[0, 0].tolist() == [0, 0, 255, 255]     # top-left: red, as B,G,R,A
     assert px[-1, -1].tolist() == [0, 0, 0, 255]     # bottom-right: black
     assert px[0, -1].tolist() == [0, 0, 0, 255]      # top-right: black
+
+
+def test_present_reports_async_gpu_errors(widget, device):
+    tex = device.texture(_rgba(64, 64), "rgba8Unorm")
+
+    # 1. A prior stored error raises GPUError before presenting.
+    device._dev._inject_error_for_testing("prior kernel error")
+    with pytest.raises(mtlpy.GPUError, match="prior kernel error"):
+        widget.present(tex, wait=False)
+
+    # 2. A failing wait=False present(texture) surfaces on synchronize() or next present().
+    device._dev._fail_next_async_for_testing("simulated present fault")
+    assert widget.present(tex, wait=False) is True
+    with pytest.raises(mtlpy.GPUError, match=r"Surface\.present failed: simulated present fault"):
+        device.synchronize()
+
+    # 3. A failing wait=False present(frame) surfaces on next present() / synchronize().
+    frame = widget.next_frame((64, 64))
+    assert frame is not None
+    device._dev._fail_next_async_for_testing("simulated frame fault")
+    assert widget.present(frame, wait=False) is True
+    with pytest.raises(mtlpy.GPUError, match=r"Surface\.present failed: simulated frame fault"):
+        device.synchronize()
+
+    # Queue remains usable afterwards.
+    assert widget.present(tex, wait=True) is True

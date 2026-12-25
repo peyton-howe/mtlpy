@@ -15,6 +15,7 @@
 #include "event.h"
 #include "fence.h"
 #include "heap.h"
+#include "metal_error.h"
 #include "pipeline.h"
 #include "queue.h"
 #include "sampler.h"
@@ -26,6 +27,8 @@ using namespace mtlpy;
 
 NB_MODULE(_mtlpy, m) {
     m.doc() = "Apple Metal GPU compute bindings";
+
+    nb::exception<GPUError>(m, "GPUError", PyExc_RuntimeError);
 
     m.def("list_devices", &Device::available_device_names);
 
@@ -133,6 +136,14 @@ NB_MODULE(_mtlpy, m) {
         .def("create_fence", &Device::create_fence,
              nb::rv_policy::take_ownership,
              nb::keep_alive<0, 1>())   // keep Device alive while Fence is alive
+        .def("synchronize", &Device::synchronize,
+             nb::arg("timeout_ms") = std::nullopt,
+             nb::call_guard<nb::gil_scoped_release>())
+        .def("_take_unreported_error", &Device::take_unreported_error)
+        .def("_inject_error_for_testing", &Device::inject_error_for_testing,
+             nb::arg("message"))
+        .def("_fail_next_async_for_testing", &Device::fail_next_async_for_testing,
+             nb::arg("reason"))
         .def("create_surface",
              [](Device& d, uintptr_t view_ptr, uint32_t pixel_format, uint32_t gravity,
                 bool linear_filter, uint32_t colorspace, bool edr, bool display_sync,
@@ -314,7 +325,15 @@ NB_MODULE(_mtlpy, m) {
             // Same raw-pointer, non-owning convention as Device.mtl_ptr/
             // Buffer.mtl_ptr -- valid only as long as this Queue is alive.
             return reinterpret_cast<uintptr_t>(q.mtl());
-        });
+        })
+        .def("synchronize", &Queue::synchronize,
+             nb::arg("timeout_ms") = std::nullopt,
+             nb::call_guard<nb::gil_scoped_release>())
+        .def("_take_unreported_error", &Queue::take_unreported_error)
+        .def("_inject_error_for_testing", &Queue::inject_error_for_testing,
+             nb::arg("message"))
+        .def("_fail_next_async_for_testing", &Queue::fail_next_async_for_testing,
+             nb::arg("reason"));
 
     nb::class_<Fence>(m, "Fence")
         .def_prop_ro("mtl_ptr", [](const Fence& f) {
@@ -346,6 +365,7 @@ NB_MODULE(_mtlpy, m) {
              // Same rationale as Pipeline::run's GIL release below -- this
              // blocks on waitUntilCompleted() when wait=True.
              nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("committed", &CommandBuffer::committed)
         .def("encode_wait_for_event", &CommandBuffer::encode_wait_for_event,
              // No keep_alive on event here or below: CommandBuffer retains the
              // MTL::Event natively until the GPU has finished with it, which

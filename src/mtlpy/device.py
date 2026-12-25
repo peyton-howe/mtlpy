@@ -5,7 +5,7 @@ from .buffer import Buffer
 from .capture import Capture, CaptureScope
 from .heap import Heap
 from .pipeline import CommandBuffer, Pipeline
-from .sync import Event, Fence, Queue, SharedEvent, SharedEventHandle
+from .sync import Event, Fence, Queue, SharedEvent, SharedEventHandle, _warn_unreported_error
 from .surface import Surface
 from .texture import Sampler, Texture
 from . import utils, shader
@@ -102,6 +102,30 @@ class Device:
 
     def __exit__(self, *exc_info) -> None:
         self.flush_cache()
+
+    def __del__(self) -> None:
+        dev = getattr(self, "_dev", None)
+        if dev is None:
+            return
+        err = dev._take_unreported_error()
+        if err is not None:
+            _warn_unreported_error(err)
+
+    def synchronize(self, timeout_ms: int | None = None) -> bool:
+        """Blocks until all wait=False work already submitted on this Device's
+        default queue has completed on the GPU (and its completion handlers
+        have run), then raises GPUError if any command buffer failed. Releases
+        the GIL while waiting so other Python threads keep running.
+
+        timeout_ms (default None) caps how long to wait in milliseconds.
+        Returns True if all prior work completed before the timeout, False on
+        timeout (still raising GPUError if an error was already recorded).
+
+        For a secondary queue created with Device.queue(), call
+        queue.synchronize() instead."""
+        if timeout_ms is not None and timeout_ms < 0:
+            raise ValueError(f"timeout_ms must be >= 0, got {timeout_ms}")
+        return self._dev.synchronize(timeout_ms)
 
     def flush_cache(self, path: str | None = None) -> None:
         """Serialize the on-disk compiled-pipeline cache now, rather than
@@ -244,7 +268,12 @@ class Device:
         (src.size * src.dtype.itemsize - src_offset). dst must have room
         for dst_offset + size_bytes -- out of range raises RuntimeError
         (validated on the C++ side, see csrc/device.cpp) rather than
-        corrupting memory or crashing."""
+        corrupting memory or crashing.
+
+        Error reporting: raises GPUError before submitting if a prior
+        wait=False operation on this Device's default queue failed. With
+        wait=False, any GPU error from this blit is recorded and raised on the
+        next operation or Device.synchronize()."""
         if src._device is not dst._device:
             raise ValueError(
                 "Buffers belong to different Device instances -- Metal does not "
@@ -345,7 +374,12 @@ class Device:
         replaceRegion copy. This is the mechanism Texture.upload_from_buffer()
         uses internally (see that method's docstring for the buf-layout/
         offset contract, which this validates identically); exposed here
-        directly for callers who'd rather reach it as a Device method."""
+        directly for callers who'd rather reach it as a Device method.
+
+        Error reporting: raises GPUError before submitting if a prior
+        wait=False operation on this Device's default queue failed. With
+        wait=False, any GPU error from this blit is recorded and raised on the
+        next operation or Device.synchronize()."""
         if buf._device is not tex._device:
             raise ValueError(
                 "Buffer and Texture belong to different Device instances -- Metal "
@@ -370,7 +404,12 @@ class Device:
         side, same as copy_texture(). buf must have room for this texture's
         tightly packed bytes starting at offset (same layout
         Texture.upload_from_buffer() expects, same validation) -- see
-        Texture.download_to_buffer()."""
+        Texture.download_to_buffer().
+
+        Error reporting: raises GPUError before submitting if a prior
+        wait=False operation on this Device's default queue failed. With
+        wait=False, any GPU error from this blit is recorded and raised on the
+        next operation or Device.synchronize()."""
         if tex._device is not buf._device:
             raise ValueError(
                 "Texture and Buffer belong to different Device instances -- Metal "

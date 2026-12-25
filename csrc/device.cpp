@@ -11,6 +11,7 @@
 #include "pipeline_cache.h"
 #include "pool_guard.h"
 #include "queue.h"
+#include "queue_state.h"
 #include "sampler.h"
 #include "texture.h"
 #include <filesystem>
@@ -22,12 +23,17 @@ namespace mtlpy {
 namespace {
 
 // Shared by every blit-only Device method below (blit_upload_texture,
-// optimize_texture_for_gpu_access, copy_texture): encode takes the one
-// call as a lambda, error_context labels which operation failed if it does.
-void run_blit(MTL::CommandQueue* queue, bool wait,
+// optimize_texture_for_gpu_access, copy_texture, copy_buffer): encode takes
+// the one call as a lambda, error_context labels which operation failed if it does.
+void run_blit(MTL::CommandQueue* queue,
+              const std::shared_ptr<QueueState>& queue_state,
+              bool wait,
               const std::function<void(MTL::BlitCommandEncoder*)>& encode,
               const char* error_context) {
     PoolGuard guard;
+
+    // Surface any stored async GPU error on this queue BEFORE submitting new work.
+    queue_state->throw_if_error();
 
     auto* cmd = queue->commandBuffer();
     if (!cmd)
@@ -37,14 +43,28 @@ void run_blit(MTL::CommandQueue* queue, bool wait,
     if (!blit)
         throw std::runtime_error("Failed to create Metal blit command encoder");
 
-    encode(blit);
-    blit->endEncoding();
-    cmd->commit();
+    struct BlitEndGuard {
+        MTL::BlitCommandEncoder* enc;
+        bool ended = false;
+        void end() { enc->endEncoding(); ended = true; }
+        ~BlitEndGuard() { if (!ended) enc->endEncoding(); }
+    } blit_guard{blit};
 
-    if (wait) {
-        cmd->waitUntilCompleted();
-        throw_if_command_buffer_error(cmd, error_context);
+    encode(blit);
+    blit_guard.end();
+
+    if (!wait) {
+        queue_state->commit_async(cmd, error_context);
+        return;
     }
+
+    const uint64_t prior = queue_state->latest_active_seq();
+    cmd->commit();
+    cmd->waitUntilCompleted();
+    if (prior > 0)
+        queue_state->wait_until_seq(prior);
+    queue_state->throw_if_error();
+    throw_if_command_buffer_error(cmd, error_context);
 }
 
 } // namespace
@@ -81,7 +101,9 @@ Device::Device(int index, const std::optional<std::string>& cache_path) {
 
     try {
         cache_ = new PipelineCache(device_, cache_path);
+        queues_ = std::make_shared<DeviceQueues>(std::make_shared<QueueState>());
     } catch (...) {  // e.g. no permission to look at cache_path
+        delete cache_;
         queue_->release();
         device_->release();
         throw;
@@ -107,7 +129,8 @@ Pipeline* Device::compile(const std::string& source, const std::string& function
                            BinaryArchive* archive) {
     auto cached = cache_->get_or_create(device_, source, function_name,
                                          archive ? archive->mtl() : nullptr);
-    return new Pipeline(cached.state, queue_, cached.required_buffer_count,
+    return new Pipeline(cached.state, queue_, queues_->default_queue(), function_name,
+                         cached.required_buffer_count,
                          cached.required_texture_count, cached.required_sampler_count);
 }
 
@@ -124,7 +147,7 @@ void Device::blit_upload_texture(Buffer* buf, size_t offset, Texture* tex,
         tex->dims() >= 2 ? tex->height() : 1,
         tex->dims() >= 3 ? tex->depth()  : 1
     );
-    run_blit(queue_, wait, [&](MTL::BlitCommandEncoder* blit) {
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
         blit->copyFromBuffer(buf->mtl(), offset, bytes_per_row, bytes_per_image, size,
                               tex->mtl(), /*destinationSlice=*/0, /*destinationLevel=*/0,
                               MTL::Origin(0, 0, 0));
@@ -138,7 +161,7 @@ void Device::blit_download_texture(Texture* tex, Buffer* buf, size_t offset,
         tex->dims() >= 2 ? tex->height() : 1,
         tex->dims() >= 3 ? tex->depth()  : 1
     );
-    run_blit(queue_, wait, [&](MTL::BlitCommandEncoder* blit) {
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
         blit->copyFromTexture(tex->mtl(), /*sourceSlice=*/0, /*sourceLevel=*/0,
                                MTL::Origin(0, 0, 0), size,
                                buf->mtl(), offset, bytes_per_row, bytes_per_image);
@@ -146,13 +169,13 @@ void Device::blit_download_texture(Texture* tex, Buffer* buf, size_t offset,
 }
 
 void Device::optimize_texture_for_gpu_access(Texture* tex, bool wait) {
-    run_blit(queue_, wait, [&](MTL::BlitCommandEncoder* blit) {
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
         blit->optimizeContentsForGPUAccess(tex->mtl());
     }, "GPU texture optimization");
 }
 
 void Device::copy_texture(Texture* src, Texture* dst, bool wait) {
-    run_blit(queue_, wait, [&](MTL::BlitCommandEncoder* blit) {
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
         blit->copyFromTexture(src->mtl(), dst->mtl());
     }, "GPU texture-to-texture copy");
 }
@@ -170,7 +193,7 @@ void Device::copy_buffer(Buffer* src, size_t src_offset, Buffer* dst, size_t dst
     if (dst_offset + size_bytes > dst->size_bytes())
         throw std::runtime_error(
             "copy_buffer: dst_offset + size_bytes exceeds destination buffer's size_bytes");
-    run_blit(queue_, wait, [&](MTL::BlitCommandEncoder* blit) {
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
         blit->copyFromBuffer(src->mtl(), src_offset, dst->mtl(), dst_offset, size_bytes);
     }, "GPU buffer-to-buffer copy");
 }
@@ -180,7 +203,8 @@ Sampler* Device::create_sampler(bool linear, bool repeat) {
 }
 
 CommandBuffer* Device::create_command_buffer(Queue* queue) {
-    return new CommandBuffer(queue ? queue->mtl() : queue_);
+    return new CommandBuffer(queue ? queue->mtl() : queue_,
+                             queue ? queue->state() : queues_->default_queue());
 }
 
 Queue* Device::create_queue() {
@@ -188,7 +212,9 @@ Queue* Device::create_queue() {
     auto* q = device_->newCommandQueue();
     if (!q)
         throw std::runtime_error("Failed to create Metal command queue");
-    return new Queue(q);
+    auto state = std::make_shared<QueueState>();
+    queues_->register_secondary(state);
+    return new Queue(q, std::move(state));
 }
 
 Event* Device::create_event() {
@@ -196,11 +222,11 @@ Event* Device::create_event() {
 }
 
 SharedEvent* Device::create_shared_event() {
-    return new SharedEvent(device_);
+    return new SharedEvent(device_, queues_);
 }
 
 SharedEvent* Device::create_shared_event_from_handle(SharedEventHandle* handle) {
-    return new SharedEvent(device_, handle);
+    return new SharedEvent(device_, handle, queues_);
 }
 
 Fence* Device::create_fence() {
@@ -284,6 +310,26 @@ CaptureScope* Device::create_capture_scope(const std::optional<std::string>& lab
     if (label)
         scope->setLabel(NS::String::string(label->c_str(), NS::UTF8StringEncoding));
     return new CaptureScope(scope);
+}
+
+bool Device::synchronize(std::optional<uint64_t> timeout_ms) {
+    return queues_->default_queue()->synchronize(timeout_ms);
+}
+
+std::optional<std::string> Device::take_unreported_error() {
+    return queues_->default_queue()->take_unreported_error();
+}
+
+void Device::inject_error_for_testing(const std::string& message) {
+    queues_->default_queue()->record_error_for_testing(message);
+}
+
+void Device::fail_next_async_for_testing(const std::string& reason) {
+    queues_->default_queue()->fail_next_async_for_testing(reason);
+}
+
+std::shared_ptr<QueueState> Device::queue_state() const {
+    return queues_->default_queue();
 }
 
 std::vector<std::string> Device::available_device_names() {

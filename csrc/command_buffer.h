@@ -2,7 +2,9 @@
 #include <Metal/Metal.hpp>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -12,6 +14,7 @@ namespace mtlpy {
 
 class Event;
 class Fence;
+class QueueState;
 
 // Lets multiple Pipeline::run() dispatches share one MTL::CommandBuffer
 // (and one MTL::ComputeCommandEncoder) instead of each paying its own
@@ -30,7 +33,7 @@ class Fence;
 // multiple threads, not just its lazy creation.
 class CommandBuffer {
 public:
-    explicit CommandBuffer(MTL::CommandQueue* queue);
+    CommandBuffer(MTL::CommandQueue* queue, std::shared_ptr<QueueState> queue_state);
     ~CommandBuffer();
 
     // Runs `fn` with this CommandBuffer's shared encoder (created lazily on
@@ -50,6 +53,7 @@ public:
     // Throws (and marks this CommandBuffer failed -- see below) if called
     // after commit(), or if fn throws.
     void encode(MTL::ComputePipelineState* state,
+                const std::string& kernel_name,
                 const std::vector<Fence*>& wait_fences,
                 const std::vector<Fence*>& signal_fences,
                 const std::function<void(MTL::ComputeCommandEncoder*)>& fn);
@@ -93,8 +97,11 @@ public:
     // `cb = device.command_buffer()` pattern the README documents as
     // equally supported).
     std::pair<double, double> commit(bool wait);
+    bool committed() const;
 
 private:
+    std::string error_context() const;
+
     // Throws if this CommandBuffer can no longer accept new work (already
     // committed, or a previous encode()/encode_wait_for_event()/
     // encode_signal_event() call already failed) -- shared by all three, so
@@ -111,11 +118,14 @@ private:
     // hold mutex_.
     void close_encoder();
 
-    std::mutex                  mutex_;
+    mutable std::mutex          mutex_;
     MTL::CommandBuffer*         cmd_;      // +1 owned (explicitly retained)
+    std::shared_ptr<QueueState> queue_state_;
     MTL::ComputeCommandEncoder* encoder_ = nullptr;  // +1 owned once created
     MTL::ComputePipelineState*  last_state_ = nullptr;  // non-owning; last state set on encoder_
     std::unordered_set<MTL::Fence*> updated_fences_;  // non-owning; updated in encoder_ so far
+    std::vector<std::string>    kernel_names_;  // distinct kernels encoded so far, for error context
+    bool                        kernel_names_truncated_ = false;
     // Fences/events encoded so far. Handed over to cmd_'s completion handler
     // by commit(wait=false), since this object may be destroyed right after.
     RetainedObjects             retained_;

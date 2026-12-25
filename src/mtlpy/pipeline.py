@@ -84,7 +84,15 @@ class Pipeline:
         docstring for what this does and doesn't guarantee (in particular:
         it only orders dispatches on the same MTL::CommandQueue -- see
         Device.event()/.shared_event() for ordering across Queues). Applies
-        whether or not cb is given."""
+        whether or not cb is given.
+
+        Error reporting: if an earlier wait=False dispatch, blit, or present on
+        this Device's default queue failed on the GPU, a self-contained run()
+        (cb=None) raises GPUError before submitting new work (and clears the
+        stored error so it is raised once). With wait=True, it also waits for
+        prior async completion handlers before returning, so a chain of
+        wait=False dispatches ending in one wait=True surfaces any earlier
+        failure on that call."""
         if cb is not None and wait is not _WAIT_UNSET:
             raise ValueError(
                 "wait has no effect when cb is given -- control waiting via "
@@ -167,7 +175,7 @@ class CommandBuffer:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        if exc_type is None and not self._committed:
+        if exc_type is None and not self._cb.committed:
             self.commit()
 
     def wait_for_event(self, event: Event, value: int) -> None:
@@ -199,11 +207,18 @@ class CommandBuffer:
         """Ends encoding and submits every dispatch encoded into this
         CommandBuffer so far. Returns (gpu_start, gpu_end) in seconds --
         combined device-side execution time across every batched dispatch,
-        not per-dispatch -- when wait=True; (0.0, 0.0) otherwise. Raises if
-        called more than once (including implicitly, via the context
-        manager's __exit__), or if a dispatch encoded into this
-        CommandBuffer previously failed (see the class docstring)."""
-        if self._committed:
+        not per-dispatch -- when wait=True; (0.0, 0.0) otherwise. Raises
+        RuntimeError if called more than once (including implicitly, via the
+        context manager's __exit__), or if a dispatch encoded into this
+        CommandBuffer previously failed (see the class docstring).
+
+        Error reporting: if an earlier wait=False submission on this queue
+        failed on the GPU, commit() raises GPUError before submitting this
+        CommandBuffer (and clears the stored error so it is raised once). With
+        wait=True, it also drains prior async completion handlers on this
+        queue and raises GPUError if any earlier work or this batch failed."""
+        if self._cb.committed:
             raise RuntimeError("CommandBuffer already committed")
+        result = self._cb.commit(wait)
         self._committed = True
-        return self._cb.commit(wait)
+        return result
