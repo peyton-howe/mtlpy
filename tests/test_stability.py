@@ -144,6 +144,27 @@ def test_buffer_outlives_local_python_refs(device):
     np.testing.assert_allclose(view, [1.0, 2.0, 3.0])
 
 
+@pytest.mark.parametrize("make_view", [
+    lambda buf: np.asarray(buf.contents),
+    lambda buf: buf.contents.view(np.ndarray),
+    lambda buf: np.asarray(buf.contents)[1:].reshape(-1, 1),
+])
+def test_buffer_outlives_plain_ndarray_views(device, make_view):
+    """Same as above for views that aren't _BackedArrays: NumPy points their
+    .base past the array holding the backref, so these used to be left
+    pointing at freed (and soon reused) GPU memory."""
+    import weakref
+
+    buf = device.buffer(np.arange(4, dtype=np.float32))
+    ref = weakref.ref(buf)
+    view = make_view(buf)
+    del buf
+    gc.collect()
+    assert ref() is not None
+    del view
+    assert ref() is None  # and released with the last view
+
+
 def test_concurrent_dispatch_from_multiple_threads(device):
     """Pipeline.run releases the GIL for its whole duration (see
     py::call_guard<gil_scoped_release>() in bindings.cpp), so multiple
@@ -210,3 +231,48 @@ kernel void scale_{i}(
         t.join()
 
     assert not errors, f"{len(errors)} worker thread(s) raised: {errors}"
+
+
+def test_concurrent_texture_transfers(device):
+    """Texture.upload()/.download() share one staging Heap per Device, sized
+    for a single transfer, and release the GIL while using it."""
+    errors = []
+
+    def worker(seed):
+        data = np.random.default_rng(seed).random((256, 256), dtype=np.float32)
+        try:
+            for _ in range(25):
+                np.testing.assert_array_equal(device.texture(data, "r32Float").numpy(), data)
+        except Exception as e:  # noqa: BLE001 -- collect and re-raise on the main thread
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors, f"{len(errors)} worker thread(s) raised: {errors}"
+
+
+def test_staging_buffer_while_heap_is_in_use(device):
+    """Deterministic version of the above: a second staging Buffer requested
+    while the first is still alive."""
+    first = device._staging_buffer(1024, np.float32)
+    second = device._staging_buffer(1 << 16, np.float32)
+    third = device._staging_buffer(1 << 16, np.float32)
+    assert len({b._buf.data_ptr for b in (first, second, third)}) == 3
+
+
+def test_failed_device_construction_releases_device(device, tmp_path):
+    import ctypes
+
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cf.CFGetRetainCount.argtypes = [ctypes.c_void_p]
+    cf.CFGetRetainCount.restype = ctypes.c_long
+
+    before = cf.CFGetRetainCount(device.mtl_ptr)  # one MTLDevice per process
+    for _ in range(50):
+        with pytest.raises(RuntimeError):
+            Device(cache_path=str(tmp_path / ("x" * 300)))  # ENAMETOOLONG
+    assert cf.CFGetRetainCount(device.mtl_ptr) - before < 50  # was 3 per Device

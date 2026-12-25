@@ -1,11 +1,18 @@
 #include "command_buffer.h"
 #include "event.h"
+#include "fence.h"
 #include "metal_error.h"
+#include "pool_guard.h"
 #include <stdexcept>
 
 namespace mtlpy {
 
 CommandBuffer::CommandBuffer(MTL::CommandQueue* queue) {
+    // Without a pool here, commandBuffer()'s own autoreleased reference
+    // (see below) would never be drained on a thread that has none, e.g.
+    // Python's main thread: every command buffer would leak, along with
+    // everything it retains if it's never committed.
+    PoolGuard guard;
     cmd_ = queue->commandBuffer();
     if (!cmd_)
         throw std::runtime_error("Failed to create Metal command buffer");
@@ -30,6 +37,7 @@ CommandBuffer::CommandBuffer(MTL::CommandQueue* queue) {
 }
 
 CommandBuffer::~CommandBuffer() {
+    PoolGuard guard;
     // If commit() was never called (e.g. the Python context manager's
     // __exit__ deliberately skips it after an exception, to discard a
     // partially-encoded batch), an encoder() that was already created is
@@ -57,10 +65,18 @@ void CommandBuffer::check_encodable() const {
 }
 
 void CommandBuffer::encode(MTL::ComputePipelineState* state,
+                            const std::vector<Fence*>& wait_fences,
+                            const std::vector<Fence*>& signal_fences,
                             const std::function<void(MTL::ComputeCommandEncoder*)>& fn) {
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     try {
+        for (auto* f : wait_fences) {
+            if (updated_fences_.count(f->mtl())) {
+                close_encoder();
+                break;
+            }
+        }
         if (!encoder_) {
             encoder_ = cmd_->computeCommandEncoder();
             if (!encoder_)
@@ -70,6 +86,12 @@ void CommandBuffer::encode(MTL::ComputePipelineState* state,
         if (state != last_state_) {
             encoder_->setComputePipelineState(state);
             last_state_ = state;
+        }
+        for (auto* f : wait_fences)
+            retained_.add(f->mtl());
+        for (auto* f : signal_fences) {
+            retained_.add(f->mtl());
+            updated_fences_.insert(f->mtl());
         }
         fn(encoder_);
     } catch (...) {
@@ -84,20 +106,25 @@ void CommandBuffer::close_encoder() {
         encoder_->release();
         encoder_ = nullptr;
         last_state_ = nullptr;
+        updated_fences_.clear();
     }
 }
 
 void CommandBuffer::encode_wait_for_event(Event* event, uint64_t value) {
+    PoolGuard guard;
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     close_encoder();
+    retained_.add(event->mtl());
     cmd_->encodeWait(event->mtl(), value);
 }
 
 void CommandBuffer::encode_signal_event(Event* event, uint64_t value) {
+    PoolGuard guard;
     std::lock_guard<std::mutex> lock(mutex_);
     check_encodable();
     close_encoder();
+    retained_.add(event->mtl());
     cmd_->encodeSignalEvent(event->mtl(), value);
 }
 
@@ -107,6 +134,7 @@ void CommandBuffer::mark_failed() {
 }
 
 std::pair<double, double> CommandBuffer::commit(bool wait) {
+    PoolGuard guard;
     std::lock_guard<std::mutex> lock(mutex_);
     if (committed_)
         throw std::runtime_error("CommandBuffer already committed");
@@ -116,12 +144,14 @@ std::pair<double, double> CommandBuffer::commit(bool wait) {
             "batch is incomplete -- create a new CommandBuffer instead");
     committed_ = true;
 
-    if (encoder_)
-        encoder_->endEncoding();
+    close_encoder();
+    if (!wait)
+        retained_.release_when_completed(cmd_);
     cmd_->commit();
 
     if (wait) {
         cmd_->waitUntilCompleted();
+        retained_.clear();
         throw_if_command_buffer_error(cmd_, "GPU execution");
         return {cmd_->GPUStartTime(), cmd_->GPUEndTime()};
     }

@@ -72,7 +72,7 @@ jobs:
   build-sdist:
     needs: tag-release
     if: needs.tag-release.outputs.released == 'true'
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
         with:
@@ -96,7 +96,7 @@ jobs:
   build-wheels:
     needs: tag-release
     if: needs.tag-release.outputs.released == 'true'
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]

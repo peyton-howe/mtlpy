@@ -173,7 +173,8 @@ class Device:
         it skips almost all of the first-write page-fault cost a brand-new
         standalone allocation pays).
 
-        Only ever holds ONE buffer's worth of space at a time: both
+        Only ever holds ONE buffer's worth of space at a time (concurrent
+        calls from other threads fall back to a standalone Buffer): both
         callers guarantee the returned Buffer is unreferenced by the time
         they return (upload() blits synchronously then lets it go;
         download() copies its contents out before returning, see its
@@ -190,7 +191,10 @@ class Device:
         explicitly (e.g. after one unusually large texture, before doing
         many more small ones)."""
         nbytes = n_elements * np.dtype(dtype).itemsize
-        if self._staging_heap is None or self._staging_heap.size < nbytes:
+        # A local, not self._staging_heap throughout: another thread may
+        # replace or clear that at any point.
+        heap = self._staging_heap
+        if heap is None or heap.size < nbytes:
             # Not self.heap(...): this internally-cached Heap needs the
             # weak-device variant (_weak_device=True) to avoid a Device <->
             # Heap reference cycle -- see Heap.__init__'s own comment. A
@@ -198,8 +202,14 @@ class Device:
             # it needs to hold this Device strongly, like every other
             # resource in this library.
             raw = self._dev.create_heap(nbytes, int(StorageMode.SHARED))
-            self._staging_heap = Heap(raw, StorageMode.SHARED, self, _weak_device=True)
-        return self._staging_heap.empty(n_elements, dtype)
+            heap = Heap(raw, StorageMode.SHARED, self, _weak_device=True)
+            self._staging_heap = heap
+        try:
+            return heap.empty(n_elements, dtype)
+        except RuntimeError:
+            # Another thread's upload()/download() has the heap's space right
+            # now (both release the GIL while they blit).
+            return self.empty(n_elements, dtype)
 
     def clear_staging_heap(self) -> int:
         """Frees _staging_buffer()'s internal Heap (used by

@@ -3,6 +3,9 @@ dispatches into one MTLCommandBuffer submission instead of each paying its
 own command-buffer-create + commit + waitUntilCompleted round trip.
 """
 import gc
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -218,3 +221,92 @@ def test_many_command_buffers_mixed_committed_and_gced(device):
         else:
             live.append(cb)  # keep some alive out of creation order
     del live
+
+
+def _run_isolated(source, **env):
+    """Runs source in its own process: a regression in the tests using this
+    hangs with the GIL held or aborts, neither of which pytest can catch."""
+    proc = subprocess.run([sys.executable, "-c", source],
+                          capture_output=True, text=True, timeout=30,
+                          env={**os.environ, **env})
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_discarded_command_buffers_do_not_exhaust_the_queue():
+    """An MTLCommandQueue only allows 64 uncompleted command buffers, and
+    blocks when asked for another. Dropping a CommandBuffer without
+    committing it has to give its slot back."""
+    _run_isolated("""
+import mtlpy
+device = mtlpy.Device(cache_path=False)
+for _ in range(200):
+    device.command_buffer()
+""")
+
+
+def test_fence_signaled_then_waited_on_in_one_batch_is_valid():
+    """Metal forbids waiting on a fence after updating it in the same encoder,
+    so a batch doing that has to be split into two. Only Metal's validation
+    layer checks this (by aborting)."""
+    _run_isolated("""
+import mtlpy, numpy as np
+from mtlpy import shader
+device = mtlpy.Device(cache_path=False)
+add = device.compile(shader.add_kernel("float"), "add")
+one, a, b, c = (device.buffer(np.ones(3, dtype=np.float32)) for _ in range(4))
+fence = device.fence()
+with device.command_buffer() as cb:
+    add.run([one, one, a], 3, cb=cb, signal_fences=[fence])
+    add.run([a, one, b], 3, cb=cb, wait_fences=[fence], signal_fences=[fence])
+    add.run([b, one, c], 3, cb=cb, wait_fences=[fence])
+np.testing.assert_allclose(c.contents, [4.0, 4.0, 4.0])
+""", MTL_DEBUG_LAYER="1")
+
+
+def test_blocking_in_command_buffer_calls_releases_the_gil():
+    """command_buffer() blocks while its queue is full, and encoding an event
+    blocks while another thread is in commit(wait=True). If either kept the
+    GIL, the thread below could never signal the event the GPU is waiting for
+    and the work would only end by failing with a GPU timeout."""
+    _run_isolated("""
+import threading, time, mtlpy
+device = mtlpy.Device(cache_path=False)
+
+def signal_soon(event):
+    def signal():
+        time.sleep(0.2)
+        event.signal(1)
+    threading.Thread(target=signal).start()
+
+gate = device.shared_event()
+batches = [device.command_buffer() for _ in range(64)]
+for cb in batches:
+    cb.wait_for_event(gate, 1)
+    cb.commit(wait=False)
+signal_soon(gate)
+device.command_buffer()
+
+gate = device.shared_event()
+cb = device.command_buffer()
+cb.wait_for_event(gate, 1)
+errors = []
+
+def commit():
+    try:
+        cb.commit()
+    except RuntimeError as e:
+        errors.append(e)
+
+committer = threading.Thread(target=commit)
+committer.start()
+time.sleep(0.2)
+signal_soon(gate)
+try:
+    cb.signal_event(gate, 2)
+except RuntimeError:
+    pass  # already committed
+else:
+    raise AssertionError("expected signal_event() after commit() to raise")
+committer.join()
+assert not errors, errors
+""")
