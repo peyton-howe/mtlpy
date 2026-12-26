@@ -16,6 +16,11 @@
 #include "fence.h"
 #include "heap.h"
 #include "metal_error.h"
+#include "mps/factory.h"
+#include "mps/guided_filter.h"
+#include "mps/histogram.h"
+#include "mps/image_op.h"
+#include "mps/matrix.h"
 #include "pipeline.h"
 #include "queue.h"
 #include "sampler.h"
@@ -155,7 +160,10 @@ NB_MODULE(_mtlpy, m) {
              nb::arg("linear_filter"), nb::arg("colorspace"), nb::arg("edr"),
              nb::arg("display_sync"), nb::arg("max_drawables"),
              nb::rv_policy::take_ownership,
-             nb::keep_alive<0, 1>());  // keep Device alive while Surface is alive
+             nb::keep_alive<0, 1>())   // keep Device alive while Surface is alive
+        .def("mps", &Device::mps,
+             nb::rv_policy::take_ownership,
+             nb::keep_alive<0, 1>());  // keep Device alive while MPSImageFactory is alive
 
     nb::class_<Buffer>(m, "Buffer")
         .def_prop_ro("data_ptr", [](const Buffer& b) {
@@ -441,4 +449,198 @@ NB_MODULE(_mtlpy, m) {
         .def_prop_ro("height",       &Frame::height)
         .def_prop_ro("pixel_format", &Frame::pixel_format)
         .def_prop_ro("presented",    &Frame::presented);
+
+    nb::class_<MPSImageFactory>(m, "MPSImageFactory")
+        .def("gaussian_blur", &MPSImageFactory::gaussian_blur,
+             nb::arg("sigma"), nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("box_blur", &MPSImageFactory::box_blur,
+             nb::arg("kernel_width"), nb::arg("kernel_height"), nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("tent_blur", &MPSImageFactory::tent_blur,
+             nb::arg("kernel_width"), nb::arg("kernel_height"), nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("sobel", &MPSImageFactory::sobel,
+             nb::arg("color_transform") = std::nullopt, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("laplacian", &MPSImageFactory::laplacian,
+             nb::arg("bias") = 0.0f, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("median", &MPSImageFactory::median,
+             nb::arg("kernel_diameter"), nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("area_max", &MPSImageFactory::area_max,
+             nb::arg("kernel_width"), nb::arg("kernel_height"), nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("area_min", &MPSImageFactory::area_min,
+             nb::arg("kernel_width"), nb::arg("kernel_height"), nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("dilate", &MPSImageFactory::dilate,
+             nb::arg("kernel_width"), nb::arg("kernel_height"), nb::arg("values"),
+             nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("erode", &MPSImageFactory::erode,
+             nb::arg("kernel_width"), nb::arg("kernel_height"), nb::arg("values"),
+             nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("threshold_binary", &MPSImageFactory::threshold_binary,
+             nb::arg("threshold_value"), nb::arg("maximum_value"),
+             nb::arg("color_transform") = std::nullopt, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("threshold_binary_inverse", &MPSImageFactory::threshold_binary_inverse,
+             nb::arg("threshold_value"), nb::arg("maximum_value"),
+             nb::arg("color_transform") = std::nullopt, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("threshold_truncate", &MPSImageFactory::threshold_truncate,
+             nb::arg("threshold_value"),
+             nb::arg("color_transform") = std::nullopt, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("threshold_to_zero", &MPSImageFactory::threshold_to_zero,
+             nb::arg("threshold_value"),
+             nb::arg("color_transform") = std::nullopt, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("threshold_to_zero_inverse", &MPSImageFactory::threshold_to_zero_inverse,
+             nb::arg("threshold_value"),
+             nb::arg("color_transform") = std::nullopt, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("convolution", &MPSImageFactory::convolution,
+             nb::arg("kernel_width"), nb::arg("kernel_height"), nb::arg("weights"),
+             nb::arg("bias") = 0.0f, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("lanczos_scale", &MPSImageFactory::lanczos_scale,
+             nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("bilinear_scale", &MPSImageFactory::bilinear_scale,
+             nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("integral", &MPSImageFactory::integral,
+             nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("integral_of_squares", &MPSImageFactory::integral_of_squares,
+             nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("euclidean_distance_transform", &MPSImageFactory::euclidean_distance_transform,
+             nb::arg("search_limit_radius") = std::nullopt, nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("transpose", &MPSImageFactory::transpose,
+             nb::arg("edge_mode") = 0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("statistics_mean_and_variance", &MPSImageFactory::statistics_mean_and_variance,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("statistics_min_and_max", &MPSImageFactory::statistics_min_and_max,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("reduce_row", &MPSImageFactory::reduce_row,
+             nb::arg("reduce_op"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("reduce_column", &MPSImageFactory::reduce_column,
+             nb::arg("reduce_op"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("histogram", &MPSImageFactory::histogram,
+             nb::arg("num_bins"), nb::arg("include_alpha"),
+             nb::arg("min_value"), nb::arg("max_value"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("histogram_equalization", &MPSImageFactory::histogram_equalization,
+             nb::arg("num_bins"), nb::arg("include_alpha"),
+             nb::arg("min_value"), nb::arg("max_value"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("guided_filter", &MPSImageFactory::guided_filter,
+             nb::arg("kernel_diameter"), nb::arg("epsilon"),
+             nb::arg("reconstruct_scale"), nb::arg("reconstruct_offset"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("matmul", &MPSImageFactory::matmul,
+             nb::arg("M"), nb::arg("N"), nb::arg("K"),
+             nb::arg("transpose_left") = false, nb::arg("transpose_right") = false,
+             nb::arg("alpha") = 1.0, nb::arg("beta") = 0.0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("matvec", &MPSImageFactory::matvec,
+             nb::arg("rows"), nb::arg("cols"), nb::arg("transpose") = false,
+             nb::arg("alpha") = 1.0, nb::arg("beta") = 0.0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("top_k", &MPSImageFactory::top_k,
+             nb::arg("k"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("random", &MPSImageFactory::random,
+             nb::arg("distribution"), nb::arg("dtype"), nb::arg("seed"),
+             nb::arg("low"), nb::arg("high"), nb::arg("mean"), nb::arg("stddev"),
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("lu_solve", &MPSImageFactory::lu_solve,
+             nb::arg("order"), nb::arg("nrhs"), nb::arg("transpose") = false,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("cholesky_solve", &MPSImageFactory::cholesky_solve,
+             nb::arg("order"), nb::arg("nrhs"), nb::arg("lower") = true,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>())
+        .def("triangular_solve", &MPSImageFactory::triangular_solve,
+             nb::arg("order"), nb::arg("nrhs"),
+             nb::arg("upper") = false, nb::arg("transpose") = false,
+             nb::arg("unit") = false, nb::arg("right") = false, nb::arg("alpha") = 1.0,
+             nb::rv_policy::take_ownership, nb::keep_alive<0, 1>());
+
+    nb::class_<MPSImageOp>(m, "MPSImageOp")
+        .def("run", &MPSImageOp::run,
+             nb::arg("src"), nb::arg("dst"), nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_rw("edge_mode", &MPSImageOp::edge_mode, &MPSImageOp::set_edge_mode);
+
+    nb::class_<MPSHistogram>(m, "MPSHistogram")
+        .def("required_size", &MPSHistogram::required_size, nb::arg("src"))
+        .def("run", &MPSHistogram::run,
+             nb::arg("src"), nb::arg("dst"), nb::arg("offset") = 0, nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSHistogramEqualization>(m, "MPSHistogramEqualization")
+        .def("required_size", &MPSHistogramEqualization::required_size, nb::arg("src"))
+        .def("run", &MPSHistogramEqualization::run,
+             nb::arg("src"), nb::arg("dst"),
+             nb::arg("histogram_buf").none() = nullptr,
+             nb::arg("offset") = 0, nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSGuidedFilter>(m, "MPSGuidedFilter")
+        .def("run", &MPSGuidedFilter::run,
+             nb::arg("src"), nb::arg("guide"), nb::arg("dst"),
+             nb::arg("weights").none() = nullptr,
+             nb::arg("single_channel_src") = true, nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSMatrixMul>(m, "MPSMatrixMul")
+        .def("run", &MPSMatrixMul::run,
+             nb::arg("a"), nb::arg("b"), nb::arg("out"),
+             nb::arg("dtype"), nb::arg("batch_size") = 1, nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSMatrixVecMul>(m, "MPSMatrixVecMul")
+        .def("run", &MPSMatrixVecMul::run,
+             nb::arg("a"), nb::arg("x"), nb::arg("out"),
+             nb::arg("dtype"), nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSMatrixTopK>(m, "MPSMatrixTopK")
+        .def("run", &MPSMatrixTopK::run,
+             nb::arg("src"), nb::arg("values"), nb::arg("indices"),
+             nb::arg("rows"), nb::arg("cols"), nb::arg("batch_size") = 1,
+             nb::arg("dtype") = 0, nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSMatrixRandom>(m, "MPSMatrixRandom")
+        .def("run", &MPSMatrixRandom::run,
+             nb::arg("dst"), nb::arg("count"), nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSMatrixLUSolve>(m, "MPSMatrixLUSolve")
+        .def("run", &MPSMatrixLUSolve::run,
+             nb::arg("a"), nb::arg("b"), nb::arg("x"),
+             nb::arg("dtype"), nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSMatrixCholeskySolve>(m, "MPSMatrixCholeskySolve")
+        .def("run", &MPSMatrixCholeskySolve::run,
+             nb::arg("a"), nb::arg("b"), nb::arg("x"),
+             nb::arg("dtype"), nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
+
+    nb::class_<MPSMatrixTriangularSolve>(m, "MPSMatrixTriangularSolve")
+        .def("run", &MPSMatrixTriangularSolve::run,
+             nb::arg("a"), nb::arg("b"), nb::arg("x"),
+             nb::arg("dtype"), nb::arg("wait") = true,
+             nb::call_guard<nb::gil_scoped_release>());
 }

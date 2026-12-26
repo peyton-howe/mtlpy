@@ -7,6 +7,7 @@
 #include "fence.h"
 #include "heap.h"
 #include "metal_error.h"
+#include "mps/factory.h"
 #include "pipeline.h"
 #include "pipeline_cache.h"
 #include "pool_guard.h"
@@ -330,6 +331,10 @@ void Device::fail_next_async_for_testing(const std::string& reason) {
 
 std::shared_ptr<QueueState> Device::queue_state() const {
     return queues_->default_queue();
+}
+
+MPSImageFactory* Device::mps() {
+    return new MPSImageFactory(device_, queue_, queues_->default_queue());
 }
 
 std::vector<std::string> Device::available_device_names() {

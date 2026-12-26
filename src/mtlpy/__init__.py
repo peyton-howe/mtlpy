@@ -10,6 +10,20 @@ from .binary_archive import BinaryArchive
 from .buffer import Buffer
 from .capture import Capture, CaptureScope
 from .heap import Heap
+from .mps import (
+    MPS,
+    MPSGuidedFilter,
+    MPSHistogram,
+    MPSHistogramEqualization,
+    MPSImageOp,
+    MPSMatrixCholeskySolve,
+    MPSMatrixLUSolve,
+    MPSMatrixMul,
+    MPSMatrixRandom,
+    MPSMatrixTopK,
+    MPSMatrixTriangularSolve,
+    MPSMatrixVecMul,
+)
 from .sync import Event, Fence, Queue, SharedEvent, SharedEventHandle
 from .texture import Sampler, Texture
 from .utils import StorageMode
@@ -24,4 +38,7 @@ __all__ = [
     "Device", "Buffer", "Heap", "Texture", "Sampler", "StorageMode", "operators",
     "list_devices", "Event", "SharedEvent", "SharedEventHandle", "Fence", "Queue",
     "BinaryArchive", "Capture", "CaptureScope", "Surface", "Frame", "GPUError",
+    "MPS", "MPSImageOp", "MPSHistogram", "MPSHistogramEqualization", "MPSGuidedFilter",
+    "MPSMatrixMul", "MPSMatrixVecMul", "MPSMatrixTopK", "MPSMatrixRandom",
+    "MPSMatrixLUSolve", "MPSMatrixCholeskySolve", "MPSMatrixTriangularSolve",
 ]

@@ -35,6 +35,12 @@ nanobind_add_module(_mtlpy
     csrc/binary_archive.cpp
     csrc/capture.cpp
     csrc/surface.mm
+    csrc/mps/factory.cpp
+    csrc/mps/kernels.mm
+    csrc/mps/image_op.mm
+    csrc/mps/histogram.mm
+    csrc/mps/guided_filter.mm
+    csrc/mps/matrix.mm
     csrc/bindings.cpp
 )
 
@@ -45,14 +51,24 @@ target_include_directories(_mtlpy PRIVATE
 
 target_link_libraries(_mtlpy PRIVATE
     "-framework Metal"
+    "-framework MetalPerformanceShaders"
     "-framework Foundation"
     "-framework QuartzCore"
     "-framework CoreGraphics"
     "-framework AppKit"
 )
 
-# surface.mm is the one Objective-C (not metal-cpp) translation unit -- it
-# holds CAMetalLayer/NSView objects, so let ARC manage them.
-set_source_files_properties(csrc/surface.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+# Objective-C++ translation units that talk directly to ObjC frameworks
+# (CAMetalLayer/NSView in surface.mm, MetalPerformanceShaders in csrc/mps/*.mm)
+# use ARC instead of metal-cpp's manual retain/release.
+set_source_files_properties(
+    csrc/surface.mm
+    csrc/mps/kernels.mm
+    csrc/mps/image_op.mm
+    csrc/mps/histogram.mm
+    csrc/mps/guided_filter.mm
+    csrc/mps/matrix.mm
+    PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+)
 
 install(TARGETS _mtlpy LIBRARY DESTINATION mtlpy)

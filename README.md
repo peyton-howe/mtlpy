@@ -167,6 +167,14 @@ into it raises `ValueError` rather than silently doing nothing); see
   for same-queue producer/consumer ordering between `Pipeline.run()`
   dispatches -- see [Advanced synchronization](#advanced-synchronization)
   below.
+- **MetalPerformanceShaders (`Device.mps`)**: Apple's tuned GPU image filters
+  (blurs, edge detection, morphology, thresholds, convolutions, scaling,
+  integral images, distance transforms, statistics, row/column reductions,
+  histograms & equalization, guided filtering) and `MPSMatrix` linear algebra /
+  RNG (`matmul`, `matvec`, `lu_solve`, `cholesky_solve`, `triangular_solve`,
+  `top_k`, `random`) -- see
+  [MetalPerformanceShaders (`Device.mps`)](#metalperformanceshaders-devicemps)
+  below.
 - **Multi-GPU support**: `mtlpy.list_devices()` lists every Metal-capable GPU
   on the machine; `mtlpy.Device(index=...)` selects one (the default targets
   the system default GPU).
@@ -783,6 +791,66 @@ Without the example widget: `device.surface(int(widget.winId()))` takes any
   corner) shown through both paths, for checking orientation and channel
   order by eye.
 
+## MetalPerformanceShaders (`Device.mps`)
+
+`device.mps` wraps Apple's tuned `MetalPerformanceShaders` image and matrix
+kernels so common image-processing and linear-algebra operations don't need
+hand-written MSL or manual threadgroup sizing:
+
+```python
+import numpy as np
+import mtlpy
+
+device = mtlpy.Device()
+src = device.texture(img, "r32Float")
+dst = device.empty_texture(img.shape, "r32Float")
+
+# Image filtering (edge_mode="clamp" avoids zero-padded border darkening)
+blur = device.mps.gaussian_blur(sigma=2.0, edge_mode="clamp")
+blur.run(src, dst)                    # wait=True by default; returns (gpu_start, gpu_end)
+
+small = device.empty_texture((240, 320), "r32Float")
+device.mps.lanczos_scale(edge_mode="clamp").run(src, small)
+
+hist = device.mps.histogram(num_bins=256)
+counts = hist.compute(device.texture(u8_img, "r8Unorm"))  # (channels, 256) uint32
+
+# Zero-copy MPSMatrix GEMM on Buffers (float32 / float16, 2D or 3D batched)
+a = device.buffer(np.random.randn(256, 128).astype(np.float32))
+b = device.buffer(np.random.randn(128, 64).astype(np.float32))
+c = device.empty((256, 64), np.float32)
+device.mps.matmul(256, 64, 128).run(a, b, c)
+```
+
+Available factories on `device.mps`:
+
+- **Blur & smoothing**: `gaussian_blur(sigma)`, `box_blur(w, h)`,
+  `tent_blur(w, h)` (all accept `edge_mode="zero" | "clamp"`, also writable on `op.edge_mode`)
+- **Edge, detail & stencils**: `sobel(color_transform=None)`,
+  `laplacian(bias=0.0)`, `convolution(weights, bias=0.0)`
+- **Morphology & nonlinear**: `median(diameter)` (`<= 8` bits/channel),
+  `area_max(w, h)`, `area_min(w, h)`, `dilate(values)`, `erode(values)`,
+  `guided_filter(diameter, epsilon=1e-3)`
+- **Thresholds**: `threshold_binary`, `threshold_binary_inverse`,
+  `threshold_truncate`, `threshold_to_zero`, `threshold_to_zero_inverse`
+  (all accept optional 3-float `color_transform`)
+- **Resizing & geometry**: `lanczos_scale()`, `bilinear_scale()`, `transpose()`
+- **Integral, distance & statistics**: `integral()`, `integral_of_squares()`,
+  `euclidean_distance_transform(search_limit_radius=None)`,
+  `statistics_mean_and_variance()`, `statistics_min_and_max()`,
+  `reduce_row(op="sum")`, `reduce_column(op="sum")` (`op` in `sum`/`mean`/`min`/`max`)
+- **Histograms**: `histogram(...)` (`MPSHistogram` with `.required_size()`,
+  `.run()`, `.compute()`) and `histogram_equalization(...)`
+- **Linear algebra & RNG (`Buffer` → `Buffer`)**: `matmul(M, N, K, ...)`,
+  `matvec(rows, cols, ...)`, `lu_solve(order, nrhs=1, ...)`,
+  `cholesky_solve(order, nrhs=1, ...)`, `triangular_solve(order, nrhs=1, ...)`,
+  `top_k(k)` (`1 <= k <= 16`), and `random(distribution="uniform"|"normal"|"default", ...)`
+
+Each factory returns a reusable GPU op that runs on the `Device`'s default
+queue, releases the GIL during `run()`, and participates in
+`Device.synchronize()` and async `mtlpy.GPUError` reporting when called with
+`wait=False`.
+
 ## Binary archives
 
 Every `Device` already compiles-once-and-reuses identical (source, function
@@ -900,6 +968,9 @@ pytest tests/
 - `test_texture.py` — texture creation/shape across pixel formats and
   dimensionalities, upload/download roundtrips, a read-write compute kernel,
   and a sampling kernel (multi-texture + sampler binding).
+- `test_mps.py` — `Device.mps` image kernels (blur, edge, morphology,
+  threshold, custom convolution, bilinear/Lanczos scaling, histograms),
+  validation, cross-device checks, lifecycle, and async `GPUError` integration.
 - `test_stability.py` — repeated-dispatch and object-lifetime stress tests
   (regression coverage for the Metal object-ownership rules in `csrc/`),
   plus multi-threaded dispatch/compilation tests (`Pipeline.run` releases
