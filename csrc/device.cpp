@@ -127,12 +127,17 @@ Heap* Device::create_heap(size_t size_bytes, uint32_t storage_mode) {
 }
 
 Pipeline* Device::compile(const std::string& source, const std::string& function_name,
-                           BinaryArchive* archive) {
+                           BinaryArchive* archive,
+                           const std::vector<FunctionConstantSpec>& constants) {
     auto cached = cache_->get_or_create(device_, source, function_name,
-                                         archive ? archive->mtl() : nullptr);
+                                         archive ? archive->mtl() : nullptr,
+                                         constants);
     return new Pipeline(cached.state, queue_, queues_->default_queue(), function_name,
                          cached.required_buffer_count,
-                         cached.required_texture_count, cached.required_sampler_count);
+                         cached.required_texture_count, cached.required_sampler_count,
+                         cached.required_threadgroup_memory_mask,
+                         cached.required_threadgroup_memory_min_bytes,
+                         (size_t)device_->maxThreadgroupMemoryLength());
 }
 
 Texture* Device::create_texture(uint32_t dims, uint32_t pixel_format,
@@ -248,6 +253,10 @@ const std::string& Device::pipeline_cache_path() const {
 
 uint32_t Device::max_threads_per_threadgroup() const {
     return (uint32_t)device_->maxThreadsPerThreadgroup().width;
+}
+
+size_t Device::max_threadgroup_memory_length() const {
+    return (size_t)device_->maxThreadgroupMemoryLength();
 }
 
 void Device::flush_cache(const std::optional<std::string>& path) {

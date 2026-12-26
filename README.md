@@ -255,7 +255,52 @@ print(b.contents)  # [1. 4. 9. 16.]
 
 `grid` may be an int (1D dispatch) or a 3-tuple/list for 2D/3D dispatch.
 Threadgroup sizing is computed automatically from the pipeline's
-`thread_execution_width` and `max_threads_per_threadgroup`.
+`thread_execution_width` and `max_threads_per_threadgroup`, or overridden via
+`threadgroup=`.
+
+### Function constants and threadgroup memory
+
+Specialize shaders at compile time with `MTLFunctionConstantValues` via
+`constants=` (by name or `[[function_constant(index)]]`), and bind dynamic
+`[[threadgroup(n)]]` shared-memory scratch tiles via `threadgroup_memory=`:
+
+```python
+source = """
+#include <metal_stdlib>
+using namespace metal;
+constant bool  SCALE_OUT [[function_constant(0)]];
+constant float FACTOR    [[function_constant(1)]];
+
+kernel void reverse_tile(
+    device const float* src       [[buffer(0)]],
+    device       float* dst       [[buffer(1)]],
+    threadgroup  float* tile      [[threadgroup(0)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    tile[lid] = src[gid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float v = tile[tg_size - 1 - lid];
+    dst[gid] = SCALE_OUT ? v * FACTOR : v;
+}
+"""
+pipe = device.compile(source, "reverse_tile", constants={"SCALE_OUT": True, "FACTOR": 2.0})
+a = device.buffer(np.arange(128, dtype=np.float32))
+b = device.empty(128, np.float32)
+pipe.run([a, b], grid=128, threadgroup=32, threadgroup_memory=32 * 4)
+```
+
+- Plain Python `bool`/`int`/`float` (or 2–4 element tuples/lists) are matched
+  and range-checked against the shader's declared Metal type; NumPy scalars and
+  1D arrays (`bool`, `int8`–`uint64`, `float16`, `float32`, length 1–4) bind
+  with their exact `MTL::DataType`. Distinct constant bindings are cached
+  separately in `PipelineCache` and work with `BinaryArchive`.
+- `threadgroup_memory` accepts an `int` (slot `0`), a `list`/`tuple` (slots
+  `0..k-1`), or a `{index: bytes}` `dict` (sparse slots). Lengths must be
+  positive multiples of 16 bytes; inspect limits via
+  `device.max_threadgroup_memory_length` and
+  `pipeline.static_threadgroup_memory_length`.
 
 ## Shapes and NumPy interop
 

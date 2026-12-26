@@ -1,4 +1,6 @@
 from __future__ import annotations
+from collections.abc import Mapping
+import operator
 import numpy as np
 from .binary_archive import BinaryArchive
 from .buffer import Buffer
@@ -48,6 +50,128 @@ def list_devices() -> list[str]:
     Device(index=...) expects. On most Macs (a single integrated GPU) this
     returns exactly one name; multi-GPU Macs (e.g. with an eGPU) list more."""
     return _mtlpy.list_devices()
+
+
+# Matches MTL::DataType enum values in metal-cpp/Metal/MTLDataType.hpp.
+# Maps numpy dtype -> tuple of (scalar, vec2, vec3, vec4) MTL::DataType codes.
+_MTL_CONSTANT_DATA_TYPES: dict[np.dtype, tuple[int, int, int, int]] = {
+    np.dtype(np.bool_):   (53, 54, 55, 56),
+    np.dtype(np.int8):    (45, 46, 47, 48),
+    np.dtype(np.uint8):   (49, 50, 51, 52),
+    np.dtype(np.int16):   (37, 38, 39, 40),
+    np.dtype(np.uint16):  (41, 42, 43, 44),
+    np.dtype(np.int32):   (29, 30, 31, 32),
+    np.dtype(np.uint32):  (33, 34, 35, 36),
+    np.dtype(np.int64):   (81, 82, 83, 84),
+    np.dtype(np.uint64):  (85, 86, 87, 88),
+    np.dtype(np.float16): (16, 17, 18, 19),
+    np.dtype(np.float32): (3,  4,  5,  6),
+}
+
+
+def _normalize_constants(constants: Mapping | None) -> list[tuple]:
+    """Converts Device.compile(..., constants=...) into the C++ tuple format:
+    (has_index, index, name, explicit_type, bytes, untyped_kind, int_vals, float_vals).
+
+    Explicit NumPy scalars/1D arrays carry their exact Metal DataType; plain
+    Python bool/int/float (or 2-4 element sequences of them) are left untyped
+    so C++ coerces and range-checks them against the shader's declared
+    MTL::FunctionConstant type."""
+    if constants is None:
+        return []
+    if not isinstance(constants, Mapping):
+        raise TypeError(f"constants must be a mapping (dict) or None, got {type(constants).__name__}")
+
+    out: list[tuple] = []
+    for key, val in constants.items():
+        if isinstance(key, bool):
+            raise TypeError("Function constant key must be str (name) or non-negative int (index), not bool")
+        if isinstance(key, str):
+            if not key:
+                raise ValueError("Function constant name cannot be empty")
+            has_index, index, name = False, 0, key
+        else:
+            try:
+                key_idx = operator.index(key)
+            except TypeError:
+                raise TypeError(
+                    f"Function constant key must be str (name) or int (index), got {type(key).__name__}"
+                ) from None
+            if key_idx < 0 or key_idx > 0xFFFFFFFF:
+                raise ValueError(f"Function constant index must be a non-negative 32-bit int, got {key_idx}")
+            has_index, index, name = True, key_idx, ""
+
+        # Explicit NumPy scalar or array -> exact Metal DataType + packed bytes.
+        if isinstance(val, (np.generic, np.ndarray)):
+            if isinstance(val, np.generic) or val.ndim == 0:
+                arr = np.ascontiguousarray(val).reshape(1)
+                lanes = 1
+            elif val.ndim == 1 and 1 <= val.shape[0] <= 4:
+                arr = np.ascontiguousarray(val)
+                lanes = arr.shape[0]
+            else:
+                raise ValueError(
+                    f"NumPy function constant {key!r} must be a scalar or 1D array of length 1..4, "
+                    f"got shape {val.shape}"
+                )
+            if arr.dtype not in _MTL_CONSTANT_DATA_TYPES:
+                hint = (
+                    " (Metal has no float64/double type; use np.float32, np.float16, or a Python float)"
+                    if arr.dtype == np.dtype(np.float64)
+                    else ""
+                )
+                raise TypeError(f"Unsupported function constant dtype {arr.dtype} for {key!r}{hint}")
+            dt_code = _MTL_CONSTANT_DATA_TYPES[arr.dtype][lanes - 1]
+            raw_bytes = arr.tobytes()
+            if lanes == 3:
+                # Pad 3-lane Metal vectors to 4 lanes so setConstantValue cannot
+                # over-read a 16-byte/4-byte/32-byte MSL 3-vector slot.
+                raw_bytes += b"\x00" * arr.dtype.itemsize
+            out.append((has_index, index, name, dt_code, raw_bytes, 0, [], []))
+            continue
+
+        # Plain Python scalar or sequence of 1..4 plain Python scalars.
+        if type(val) in (bool, int, float):
+            elems = (val,)
+        elif isinstance(val, (tuple, list)):
+            if not (1 <= len(val) <= 4):
+                raise ValueError(
+                    f"Sequence function constant {key!r} must have length 1..4, got {len(val)}"
+                )
+            elems = tuple(val)
+            if any(isinstance(x, np.generic) for x in elems):
+                raise TypeError(
+                    f"Function constant {key!r} sequence contains NumPy scalar(s); "
+                    "pass a 1D np.ndarray with an explicit dtype instead"
+                )
+        else:
+            raise TypeError(
+                f"Unsupported function constant value type {type(val).__name__} for {key!r}; "
+                "pass a bool, int, float, 1..4-element tuple/list, or NumPy scalar/array"
+            )
+
+        if all(isinstance(x, bool) for x in elems):
+            out.append((has_index, index, name, 0, b"", 0, [1 if x else 0 for x in elems], []))
+        elif any(isinstance(x, bool) for x in elems):
+            raise TypeError(f"Function constant {key!r} cannot mix bool with numeric elements")
+        elif all(isinstance(x, int) for x in elems):
+            if any(x > 0x7FFFFFFFFFFFFFFF or x < -0x8000000000000000 for x in elems):
+                if all(0 <= x <= 0xFFFFFFFFFFFFFFFF for x in elems):
+                    # Encode uint64 values as untyped_kind=3 (bit-cast to int64)
+                    # so C++ still checks against the shader's declared type
+                    # (giving "out of range" for uint, or converting to float).
+                    bits = [x - (1 << 64) if x >= (1 << 63) else x for x in elems]
+                    out.append((has_index, index, name, 0, b"", 3, bits, []))
+                else:
+                    raise OverflowError(f"Function constant {key!r} integer value out of 64-bit range")
+            else:
+                out.append((has_index, index, name, 0, b"", 1, [int(x) for x in elems], []))
+        elif all(isinstance(x, (int, float)) for x in elems):
+            out.append((has_index, index, name, 0, b"", 2, [], [float(x) for x in elems]))
+        else:
+            raise TypeError(f"Unsupported element type in sequence function constant {key!r}")
+
+    return out
 
 
 class Device:
@@ -284,13 +408,36 @@ class Device:
             size_bytes = src.size * src.dtype.itemsize - src_offset
         self._dev.copy_buffer(src._buf, src_offset, dst._buf, dst_offset, size_bytes, wait)
 
-    def compile(self, source: str, function_name: str, archive: BinaryArchive | None = None) -> Pipeline:
-        """archive (default None), if given, additionally registers the
-        compiled pipeline into that BinaryArchive -- on top of this
-        Device's own internal cache, which always happens regardless. See
-        BinaryArchive's class docstring for why you'd want a second,
-        explicit archive."""
-        raw = self._dev.compile(source, function_name, archive._archive if archive is not None else None)
+    def compile(self, source: str, function_name: str, archive: BinaryArchive | None = None,
+                *, constants: Mapping | None = None) -> Pipeline:
+        """Compiles MSL source and returns a reusable compute Pipeline.
+
+        archive (default None), if given, additionally registers the compiled
+        pipeline into that BinaryArchive -- on top of this Device's own
+        internal cache, which always happens regardless. See BinaryArchive's
+        class docstring for why you'd want a second, explicit archive.
+
+        constants (default None), if given, is a dict mapping Metal function
+        constant names (str) or [[function_constant(index)]] indices (int) to
+        values for compile-time specialization via MTLFunctionConstantValues:
+
+            pipe = device.compile(src, "kernel", constants={"TILE": 16, "USE_HALF": True})
+
+        Plain Python bool/int/float (or 2-4 element sequences) are automatically
+        matched and range-checked against the shader's declared Metal type
+        (e.g. uint vs int, half vs float). NumPy scalars and 1D arrays of
+        length 1-4 (bool, int8/16/32/64, uint8/16/32/64, float16, float32)
+        bind with their exact Metal DataType. Only constants active in
+        function_name may be passed (unused or misspelled constants raise
+        ValueError). Distinct constant bindings are cached separately in
+        PipelineCache."""
+        raw_constants = _normalize_constants(constants)
+        raw = self._dev.compile(
+            source,
+            function_name,
+            archive._archive if archive is not None else None,
+            raw_constants,
+        )
         return Pipeline(raw, self)
 
     def heap(self, size_bytes: int, storage: StorageMode = StorageMode.SHARED) -> Heap:
@@ -651,6 +798,12 @@ class Device:
     @property
     def max_threads_per_threadgroup(self) -> int:
         return self._dev.max_threads_per_threadgroup()
+
+    @property
+    def max_threadgroup_memory_length(self) -> int:
+        """Maximum total threadgroup (shared) memory in bytes per threadgroup
+        on this device (static + dynamic combined; 32,768 bytes on Apple Silicon)."""
+        return self._dev.max_threadgroup_memory_length()
 
     @property
     def mps(self) -> MPS:
