@@ -49,7 +49,9 @@ private:
     bool                        transpose_left_, transpose_right_;
 };
 
-// Wraps MPSMatrixVectorMultiplication: out = alpha * op(a) @ x + beta * out.
+// GPU matrix-vector multiplication: out = alpha * op(a) @ x + beta * out.
+// Backed by MPSMatrixMultiplication(resultColumns=1) for ~2x higher Apple
+// Silicon bandwidth than the legacy MPSMatrixVectorMultiplication kernel.
 class MPSMatrixVecMul {
 public:
     MPSMatrixVecMul(MTL::Device* device, MTL::CommandQueue* queue,

@@ -795,6 +795,17 @@ def test_matrix_matvec(device):
     )
     np.testing.assert_allclose(y_buf.numpy(), 1.5 * (a_np.T @ x2) - 0.5 * y0, rtol=1e-4, atol=1e-4)
 
+    # Odd dimensions + float16 (verifies 1-column rowBytes alignment)
+    a16 = rng.normal(size=(17, 13)).astype(np.float16)
+    x16 = rng.normal(size=(13,)).astype(np.float16)
+    y16 = device.empty(17, np.float16)
+    device.mps.matvec(17, 13).run(device.buffer(a16), device.buffer(x16), y16)
+    np.testing.assert_allclose(
+        y16.numpy().astype(np.float32),
+        a16.astype(np.float32) @ x16.astype(np.float32),
+        rtol=2e-2, atol=5e-2,
+    )
+
 
 def test_matrix_top_k_1d_2d_and_batched(device):
     rng = np.random.default_rng(19)
