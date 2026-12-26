@@ -26,6 +26,7 @@ class Fence;
 class BinaryArchive;
 class CaptureScope;
 class MPSImageFactory;
+struct FunctionConstantSpec;
 
 class Device {
 public:
@@ -48,8 +49,10 @@ public:
 
     // archive (default nullptr) -- see BinaryArchive's class doc comment
     // and PipelineCache::get_or_create's extra_archive param.
+    // constants (default empty) -- Metal function constant specializations.
     Pipeline* compile(const std::string& source, const std::string& function_name,
-                       BinaryArchive* archive = nullptr);
+                       BinaryArchive* archive = nullptr,
+                       const std::vector<FunctionConstantSpec>& constants = {});
 
     // dims is 1/2/3 (see Texture); pixel_format is a raw MTL::PixelFormat
     // value (see src/mtlpy/utils.py's pixel format table). usage/
@@ -146,6 +149,7 @@ public:
     const std::string& pipeline_cache_path() const;
 
     uint32_t max_threads_per_threadgroup() const;
+    size_t   max_threadgroup_memory_length() const;
 
     // path (default std::nullopt) overrides the destination for this call
     // only -- see PipelineCache::flush().

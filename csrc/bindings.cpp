@@ -22,6 +22,7 @@
 #include "mps/image_op.h"
 #include "mps/matrix.h"
 #include "pipeline.h"
+#include "pipeline_cache.h"
 #include "queue.h"
 #include "sampler.h"
 #include "texture.h"
@@ -44,11 +45,35 @@ NB_MODULE(_mtlpy, m) {
              nb::arg("size_bytes"), nb::arg("storage_mode"),
              nb::rv_policy::take_ownership,
              nb::keep_alive<0, 1>())   // keep Device alive while Buffer is alive
-        .def("compile", &Device::compile,
-             nb::arg("source"), nb::arg("function_name"), nb::arg("archive") = nullptr,
+        .def("compile",
+             [](Device& d, const std::string& source, const std::string& function_name,
+                BinaryArchive* archive, const std::vector<nb::tuple>& raw_constants) {
+                 std::vector<FunctionConstantSpec> constants;
+                 constants.reserve(raw_constants.size());
+                 for (const auto& t : raw_constants) {
+                     FunctionConstantSpec spec;
+                     spec.has_index     = nb::cast<bool>(t[0]);
+                     spec.index         = nb::cast<uint32_t>(t[1]);
+                     spec.name          = nb::cast<std::string>(t[2]);
+                     spec.explicit_type = nb::cast<uint32_t>(t[3]);
+                     auto b             = nb::cast<nb::bytes>(t[4]);
+                     spec.bytes.assign(
+                         reinterpret_cast<const uint8_t*>(b.c_str()),
+                         reinterpret_cast<const uint8_t*>(b.c_str()) + b.size());
+                     spec.untyped_kind  = nb::cast<uint8_t>(t[5]);
+                     spec.int_vals      = nb::cast<std::vector<int64_t>>(t[6]);
+                     spec.float_vals    = nb::cast<std::vector<double>>(t[7]);
+                     constants.push_back(std::move(spec));
+                 }
+                 return d.compile(source, function_name, archive, constants);
+             },
+             nb::arg("source"), nb::arg("function_name"),
+             nb::arg("archive").none() = nullptr,
+             nb::arg("constants") = std::vector<nb::tuple>{},
              nb::rv_policy::take_ownership,
              nb::keep_alive<0, 1>())   // keep Device alive while Pipeline is alive
-        .def("max_threads_per_threadgroup", &Device::max_threads_per_threadgroup)
+        .def("max_threads_per_threadgroup",   &Device::max_threads_per_threadgroup)
+        .def("max_threadgroup_memory_length", &Device::max_threadgroup_memory_length)
         .def("flush_cache", &Device::flush_cache, nb::arg("path") = std::nullopt)
         .def("create_binary_archive", &Device::create_binary_archive,
              nb::arg("path"),
@@ -397,6 +422,7 @@ NB_MODULE(_mtlpy, m) {
              nb::arg("threadgroup") = std::nullopt,
              nb::arg("wait_fences") = std::vector<Fence*>{},
              nb::arg("signal_fences") = std::vector<Fence*>{},
+             nb::arg("threadgroup_memory") = std::vector<std::pair<uint32_t, size_t>>{},
              // Pipeline::run touches only raw C++/Metal state after argument
              // conversion (no PyObject* access), so it's safe to release the
              // GIL for the whole call -- otherwise a wait=True dispatch fully
@@ -410,8 +436,9 @@ NB_MODULE(_mtlpy, m) {
              // on every call, for the Pipeline's lifetime -- and nanobind
              // scans all of a nurse's previous patients on each call.)
              nb::call_guard<nb::gil_scoped_release>())
-        .def("thread_execution_width",      &Pipeline::thread_execution_width)
-        .def("max_threads_per_threadgroup", &Pipeline::max_threads_per_threadgroup);
+        .def("thread_execution_width",           &Pipeline::thread_execution_width)
+        .def("max_threads_per_threadgroup",      &Pipeline::max_threads_per_threadgroup)
+        .def("static_threadgroup_memory_length", &Pipeline::static_threadgroup_memory_length);
 
     nb::class_<Surface>(m, "Surface")
         // present() never touches AppKit, so it can drop the GIL --

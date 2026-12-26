@@ -1,11 +1,30 @@
 #pragma once
 #include <Metal/Metal.hpp>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace mtlpy {
+
+// One function constant specialization entry passed to Device::compile().
+// Either explicit_type != 0 (caller supplied an explicit NumPy scalar/vector
+// matching an MTL::DataType, with packed little-endian bytes), or
+// explicit_type == 0 (untyped Python bool/int/float scalar or sequence, to be
+// coerced and range-checked against the shader's declared MTL::FunctionConstant
+// type at specialization time).
+struct FunctionConstantSpec {
+    std::string          name;
+    uint32_t             index         = 0;
+    bool                 has_index     = false;
+    uint32_t             explicit_type = 0;  // MTL::DataType (0 == DataTypeNone)
+    std::vector<uint8_t> bytes;
+    uint8_t              untyped_kind  = 0;  // 0=Bool, 1=Int, 2=Float
+    std::vector<int64_t> int_vals;
+    std::vector<double>  float_vals;
+};
 
 struct CachedPipeline {
     MTL::ComputePipelineState* state;
@@ -23,6 +42,9 @@ struct CachedPipeline {
     uint32_t required_buffer_count;
     uint32_t required_texture_count;
     uint32_t required_sampler_count;
+    // Bitmask of active [[threadgroup(i)]] argument indices (bit i set => slot i
+    // must be bound with a non-zero length via setThreadgroupMemoryLength).
+    uint32_t required_threadgroup_memory_mask;
 };
 
 class PipelineCache {
@@ -48,10 +70,11 @@ public:
     // build a fresh descriptor for extra_archive without recompiling
     // `source`.
     CachedPipeline get_or_create(
-        MTL::Device*         device,
-        const std::string&   source,
-        const std::string&   function_name,
-        MTL::BinaryArchive*  extra_archive = nullptr
+        MTL::Device*                             device,
+        const std::string&                       source,
+        const std::string&                       function_name,
+        MTL::BinaryArchive*                      extra_archive = nullptr,
+        const std::vector<FunctionConstantSpec>& constants = {}
     );
 
     // Serialize the on-disk binary archive now, without waiting for the

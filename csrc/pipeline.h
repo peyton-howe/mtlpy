@@ -23,7 +23,9 @@ public:
              std::string function_name,
              uint32_t required_buffer_count = 0,
              uint32_t required_texture_count = 0,
-             uint32_t required_sampler_count = 0);
+             uint32_t required_sampler_count = 0,
+             uint32_t required_threadgroup_memory_mask = 0,
+             size_t   max_threadgroup_memory_length = 0);
 
     // Buffers, textures, and samplers occupy independent binding namespaces
     // in Metal Shading Language ([[buffer(n)]] / [[texture(n)]] /
@@ -80,11 +82,13 @@ public:
         CommandBuffer*                   external_cb = nullptr,
         const std::optional<std::array<uint32_t, 3>>& threadgroup = std::nullopt,
         const std::vector<Fence*>&       wait_fences = {},
-        const std::vector<Fence*>&       signal_fences = {}
+        const std::vector<Fence*>&       signal_fences = {},
+        const std::vector<std::pair<uint32_t, size_t>>& threadgroup_memory = {}
     );
 
-    uint32_t thread_execution_width()       const;
-    uint32_t max_threads_per_threadgroup()  const;
+    uint32_t thread_execution_width()          const;
+    uint32_t max_threads_per_threadgroup()     const;
+    size_t   static_threadgroup_memory_length() const;
 
 private:
     MTL::ComputePipelineState*         state_;  // non-owning; owned by PipelineCache
@@ -95,6 +99,8 @@ private:
     uint32_t                           required_buffer_count_;
     uint32_t                           required_texture_count_;
     uint32_t                           required_sampler_count_;
+    uint32_t                           required_threadgroup_memory_mask_;
+    size_t                             max_threadgroup_memory_length_;
 
     MTL::Size compute_threadgroup_size(const std::array<uint32_t, 3>& grid) const;
     MTL::Size validate_threadgroup_size(const std::array<uint32_t, 3>& threadgroup) const;
