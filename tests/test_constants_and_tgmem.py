@@ -1,5 +1,9 @@
 """Tests for Phase 1.1 (MTLFunctionConstantValues) and Phase 1.2 (explicit
 threadgroup memory length & introspection)."""
+import os
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 
@@ -298,10 +302,44 @@ def test_function_constants_validation_errors(device):
         device.compile(src, "k", constants={"U": 1})
 
     # Unknown name / index
-    with pytest.raises(ValueError, match="no function constant"):
+    with pytest.raises(ValueError, match="no active function constant"):
         device.compile(src, "k", constants={"U": 1, "F": True, "B": 0, "TYPO": 5})
-    with pytest.raises(ValueError, match="no function constant"):
+    with pytest.raises(ValueError, match="no active function constant"):
         device.compile(src, "k", constants={99: 1})
+
+    # Large Python int (>= 2^63) gives consistent out-of-range error for uint
+    with pytest.raises(ValueError, match="out of range for uint"):
+        device.compile(src, "k", constants={"U": 1 << 63, "F": True, "B": 0})
+
+    # NumPy integer key is accepted via operator.index(); NumPy scalar in tuple is rejected
+    p_np_key = device.compile(src, "k", constants={np.int64(0): 7, np.int32(1): False, np.uint8(2): 0})
+    out_u = device.empty(1, np.uint32)
+    p_np_key.run([out_u], grid=1)
+    assert int(out_u.numpy()[0]) == 7
+
+    with pytest.raises(TypeError, match="NumPy scalar"):
+        device.compile(src, "k", constants={"U": (np.float64(1.0), 2.0)})
+
+    # Float & half overflow checks (explicit inf/nan remain allowed)
+    src_fh = """
+    #include <metal_stdlib>
+    using namespace metal;
+    constant half  H [[function_constant(0)]];
+    constant float F [[function_constant(1)]];
+    kernel void fh(device float* out [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+        if (id == 0) { out[0] = float(H); out[1] = F; }
+    }
+    """
+    with pytest.raises(ValueError, match="overflows half"):
+        device.compile(src_fh, "fh", constants={"H": 70000, "F": 1.0})
+    with pytest.raises(ValueError, match="overflows float"):
+        device.compile(src_fh, "fh", constants={"H": 1.0, "F": 1e39})
+    # Large int >= 2^63 converts cleanly to float; explicit inf/nan are allowed.
+    p_inf = device.compile(src_fh, "fh", constants={"H": float("inf"), "F": 1 << 63})
+    out_fh = device.empty(2, np.float32)
+    p_inf.run([out_fh], grid=1)
+    assert np.isinf(out_fh.numpy()[0])
+    np.testing.assert_allclose(out_fh.numpy()[1], float(1 << 63), rtol=1e-5)
 
     # Duplicate binding via name + index
     with pytest.raises(ValueError, match="Duplicate function constant"):
@@ -525,14 +563,102 @@ def test_threadgroup_memory_validation_errors(device):
     with pytest.raises(TypeError, match="must be an int"):
         p.run([buf], grid=32, threadgroup=32, threadgroup_memory=[16.0, 16])
 
-    # Exceeds device.max_threadgroup_memory_length
+    # Exceeds device.max_threadgroup_memory_length (including 64-bit wraparound)
     over = ((device.max_threadgroup_memory_length + 16) // 16) * 16
     with pytest.raises(ValueError, match="exceeds device max_threadgroup_memory_length"):
         p.run([buf], grid=32, threadgroup=32, threadgroup_memory=[over, 16])
+    with pytest.raises(ValueError, match="exceeds device max_threadgroup_memory_length"):
+        p.run([buf], grid=32, threadgroup=32, threadgroup_memory={0: 1 << 63, 1: 1 << 63})
 
-    # Failed threadgroup_memory check inside a batched CommandBuffer poisons cb.
+    # NumPy integer accepted via operator.index()
+    p.run([buf], grid=32, threadgroup=32, threadgroup_memory=[np.int64(128), np.int32(128)])
+
+    # Undersized fixed-size threadgroup struct/array reference rejected via reflection
+    src_fixed_tg = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct Tile64 { float data[64]; };
+    kernel void fixed_tg(
+        device float* buf [[buffer(0)]],
+        threadgroup Tile64& tile [[threadgroup(0)]],
+        uint gid [[thread_position_in_grid]],
+        uint lid [[thread_position_in_threadgroup]])
+    {
+        tile.data[lid] = buf[gid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        buf[gid] = tile.data[lid];
+    }
+    """
+    p_fixed = device.compile(src_fixed_tg, "fixed_tg")
+    with pytest.raises(ValueError, match="smaller than the kernel's minimum argument size"):
+        p_fixed.run([buf], grid=32, threadgroup=32, threadgroup_memory=16)
+    p_fixed.run([buf], grid=32, threadgroup=32, threadgroup_memory=64 * 4)
+
+    # Failed threadgroup_memory checks (both C++ and Python-side) poison cb.
     cb = device.command_buffer()
     with pytest.raises(RuntimeError, match="threadgroup"):
         p.run([buf], grid=32, threadgroup=32, cb=cb)
     with pytest.raises(RuntimeError):
         cb.commit()
+
+    cb_py = device.command_buffer()
+    with pytest.raises(ValueError, match="multiple of 16"):
+        p.run([buf], grid=32, threadgroup=32, cb=cb_py, threadgroup_memory=[12, 16])
+    with pytest.raises(RuntimeError):
+        cb_py.commit()
+
+
+def test_threadgroup_memory_batched_reset_under_metal_debug_layer():
+    """Verify under MTL_DEBUG_LAYER=1 that resetting dynamic threadgroup memory
+    with setThreadgroupMemoryLength(0, idx) after each batched dispatch is
+    accepted by Metal's API validation layer and prevents overflow into a
+    subsequent static-threadgroup-memory dispatch in the same CommandBuffer."""
+    script = """
+import numpy as np
+import mtlpy
+
+device = mtlpy.Device(cache_path=False)
+max_tg = device.max_threadgroup_memory_length
+half_plus = ((max_tg // 2 + 2048) // 16) * 16
+static_floats = half_plus // 4
+
+src_dyn = '''
+#include <metal_stdlib>
+using namespace metal;
+kernel void dyn_big(
+    device float* buf [[buffer(0)]],
+    threadgroup float* scratch [[threadgroup(0)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]])
+{
+    scratch[lid] = buf[gid] + 1.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    buf[gid] = scratch[lid];
+}
+'''
+src_static = f'''
+#include <metal_stdlib>
+using namespace metal;
+kernel void static_big(
+    device float* buf [[buffer(0)]],
+    uint gid [[thread_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]])
+{{{{
+    threadgroup float scratch[{static_floats}];
+    scratch[lid] = buf[gid] * 2.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    buf[gid] = scratch[lid];
+}}}}
+'''
+p_dyn = device.compile(src_dyn, "dyn_big")
+p_static = device.compile(src_static, "static_big")
+buf = device.buffer(np.arange(64, dtype=np.float32))
+with device.command_buffer() as cb:
+    p_dyn.run([buf], grid=64, threadgroup=32, cb=cb, threadgroup_memory=half_plus)
+    p_static.run([buf], grid=64, threadgroup=32, cb=cb)
+np.testing.assert_allclose(buf.numpy(), (np.arange(64, dtype=np.float32) + 1.0) * 2.0)
+"""
+    env = os.environ.copy()
+    env["MTL_DEBUG_LAYER"] = "1"
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"MTL_DEBUG_LAYER=1 failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

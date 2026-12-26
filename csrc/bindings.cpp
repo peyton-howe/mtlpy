@@ -399,6 +399,7 @@ NB_MODULE(_mtlpy, m) {
              // blocks on waitUntilCompleted() when wait=True.
              nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("committed", &CommandBuffer::committed)
+        .def("_mark_failed", &CommandBuffer::mark_failed)
         .def("encode_wait_for_event", &CommandBuffer::encode_wait_for_event,
              // No keep_alive on event here or below: CommandBuffer retains the
              // MTL::Event natively until the GPU has finished with it, which

@@ -1,5 +1,6 @@
 #pragma once
 #include <Metal/Metal.hpp>
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -21,7 +22,7 @@ struct FunctionConstantSpec {
     bool                 has_index     = false;
     uint32_t             explicit_type = 0;  // MTL::DataType (0 == DataTypeNone)
     std::vector<uint8_t> bytes;
-    uint8_t              untyped_kind  = 0;  // 0=Bool, 1=Int, 2=Float
+    uint8_t              untyped_kind  = 0;  // 0=Bool, 1=Int, 2=Float, 3=UInt64 (bits in int_vals)
     std::vector<int64_t> int_vals;
     std::vector<double>  float_vals;
 };
@@ -43,8 +44,10 @@ struct CachedPipeline {
     uint32_t required_texture_count;
     uint32_t required_sampler_count;
     // Bitmask of active [[threadgroup(i)]] argument indices (bit i set => slot i
-    // must be bound with a non-zero length via setThreadgroupMemoryLength).
-    uint32_t required_threadgroup_memory_mask;
+    // must be bound with a non-zero length via setThreadgroupMemoryLength), plus
+    // per-slot minimum byte sizes reported by reflection (threadgroupMemoryDataSize).
+    uint32_t                required_threadgroup_memory_mask;
+    std::array<size_t, 31>  required_threadgroup_memory_min_bytes;
 };
 
 class PipelineCache {

@@ -40,6 +40,10 @@ NS::URL* url_for(const std::string& path) {
 template <typename T>
 struct ReleaseGuard {
     T* ptr = nullptr;
+    ReleaseGuard() = default;
+    explicit ReleaseGuard(T* p) : ptr(p) {}
+    ReleaseGuard(const ReleaseGuard&) = delete;
+    ReleaseGuard& operator=(const ReleaseGuard&) = delete;
     ~ReleaseGuard() {
         if (ptr)
             ptr->release();
@@ -209,7 +213,11 @@ std::vector<uint8_t> pack_untyped_constant(const FunctionConstantSpec& spec,
     }
 
     using B = ConstantTypeInfo::Base;
-    std::vector<uint8_t> out(info->lanes * info->elem_bytes);
+    // Pad 3-lane vectors to 4 lanes (zero-initialized): in MSL, float3/int3/
+    // bool3/long3 have the same stride/size as 4-lane vectors, so padding
+    // guarantees setConstantValue can never read past the buffer allocation.
+    const size_t alloc_lanes = (info->lanes == 3) ? 4 : info->lanes;
+    std::vector<uint8_t> out(alloc_lanes * info->elem_bytes, 0);
 
     if (info->base == B::Bool) {
         if (spec.untyped_kind != 0) {
@@ -234,48 +242,87 @@ std::vector<uint8_t> pack_untyped_constant(const FunctionConstantSpec& spec,
                 "Function constant " + label + " expects integer type " + info->name +
                 ", got float value");
         }
+        const bool is_u64 = (spec.untyped_kind == 3);
         for (size_t i = 0; i < info->lanes; ++i) {
-            const int64_t v = spec.int_vals[i];
-            if (info->base == B::Signed) {
-                if (v < info->min_i || (v > 0 && (uint64_t)v > info->max_u)) {
-                    throw std::invalid_argument(
-                        "Function constant " + label + " value " + std::to_string(v) +
-                        " out of range for " + info->name);
+            uint64_t raw_bits = 0;
+            if (is_u64) {
+                const uint64_t u = static_cast<uint64_t>(spec.int_vals[i]);
+                if (info->base == B::Signed) {
+                    if (u > info->max_u) {
+                        throw std::invalid_argument(
+                            "Function constant " + label + " value " + std::to_string(u) +
+                            " out of range for " + info->name);
+                    }
+                } else {
+                    if (u > info->max_u) {
+                        throw std::invalid_argument(
+                            "Function constant " + label + " value " + std::to_string(u) +
+                            " out of range for " + info->name);
+                    }
                 }
+                raw_bits = u;
             } else {
-                if (v < 0 || (uint64_t)v > info->max_u) {
-                    throw std::invalid_argument(
-                        "Function constant " + label + " value " + std::to_string(v) +
-                        " out of range for " + info->name);
+                const int64_t v = spec.int_vals[i];
+                if (info->base == B::Signed) {
+                    if (v < info->min_i || (v > 0 && (uint64_t)v > info->max_u)) {
+                        throw std::invalid_argument(
+                            "Function constant " + label + " value " + std::to_string(v) +
+                            " out of range for " + info->name);
+                    }
+                } else {
+                    if (v < 0 || (uint64_t)v > info->max_u) {
+                        throw std::invalid_argument(
+                            "Function constant " + label + " value " + std::to_string(v) +
+                            " out of range for " + info->name);
+                    }
                 }
+                raw_bits = static_cast<uint64_t>(v);
             }
             uint8_t* dst = out.data() + i * info->elem_bytes;
             if (info->elem_bytes == 1) {
-                uint8_t b = (uint8_t)v;
+                uint8_t b = (uint8_t)raw_bits;
                 std::memcpy(dst, &b, 1);
             } else if (info->elem_bytes == 2) {
-                uint16_t s = (uint16_t)v;
+                uint16_t s = (uint16_t)raw_bits;
                 std::memcpy(dst, &s, 2);
             } else if (info->elem_bytes == 4) {
-                uint32_t w = (uint32_t)v;
+                uint32_t w = (uint32_t)raw_bits;
                 std::memcpy(dst, &w, 4);
             } else {
-                uint64_t q = (uint64_t)v;
-                std::memcpy(dst, &q, 8);
+                std::memcpy(dst, &raw_bits, 8);
             }
         }
         return out;
     }
 
-    // Float or Half: accept both Python float and Python int (e.g. SCALE=2).
+    // Float or Half: accept Python float or int (e.g. SCALE=2), rejecting
+    // finite inputs that overflow to infinity while still allowing explicit
+    // inf / -inf / nan.
     for (size_t i = 0; i < info->lanes; ++i) {
-        const double d = (spec.untyped_kind == 2) ? spec.float_vals[i] : (double)spec.int_vals[i];
+        double d = 0.0;
+        if (spec.untyped_kind == 2) {
+            d = spec.float_vals[i];
+        } else if (spec.untyped_kind == 3) {
+            d = static_cast<double>(static_cast<uint64_t>(spec.int_vals[i]));
+        } else {
+            d = static_cast<double>(spec.int_vals[i]);
+        }
         uint8_t* dst = out.data() + i * info->elem_bytes;
         if (info->base == B::Float) {
-            float f = (float)d;
+            float f = static_cast<float>(d);
+            if (std::isfinite(d) && !std::isfinite(f)) {
+                throw std::invalid_argument(
+                    "Function constant " + label + " value " + std::to_string(d) +
+                    " overflows " + info->name);
+            }
             std::memcpy(dst, &f, sizeof(float));
         } else {
-            __fp16 h = (__fp16)d;
+            __fp16 h = static_cast<__fp16>(d);
+            if (std::isfinite(d) && !std::isfinite(static_cast<float>(h))) {
+                throw std::invalid_argument(
+                    "Function constant " + label + " value " + std::to_string(d) +
+                    " overflows " + info->name);
+            }
             std::memcpy(dst, &h, sizeof(__fp16));
         }
     }
@@ -438,7 +485,8 @@ CachedPipeline PipelineCache::get_or_create(
             MTL::FunctionConstant* declared = lookup_declared_constant(fc_dict, spec);
             if (!declared) {
                 throw std::invalid_argument(
-                    "Function '" + function_name + "' has no function constant " + label);
+                    "Function '" + function_name + "' has no active function constant " + label +
+                    " (it may be misspelled or unused by this function)");
             }
             const NS::UInteger resolved_index = declared->index();
             if (std::find(seen_indices.begin(), seen_indices.end(), resolved_index) != seen_indices.end()) {
@@ -562,6 +610,7 @@ CachedPipeline PipelineCache::get_or_create(
     uint32_t required_texture_count           = 0;
     uint32_t required_sampler_count           = 0;
     uint32_t required_threadgroup_memory_mask = 0;
+    std::array<size_t, 31> required_threadgroup_memory_min_bytes{};
     if (reflection) {
         auto* args = reflection->arguments();
         for (NS::UInteger i = 0; i < args->count(); ++i) {
@@ -581,8 +630,12 @@ CachedPipeline PipelineCache::get_or_create(
                     required_sampler_count = std::max(required_sampler_count, index);
                     break;
                 case MTL::ArgumentTypeThreadgroupMemory:
-                    if (raw_index < 31)
+                    if (raw_index < 31) {
                         required_threadgroup_memory_mask |= (1u << raw_index);
+                        required_threadgroup_memory_min_bytes[raw_index] = std::max(
+                            required_threadgroup_memory_min_bytes[raw_index],
+                            (size_t)arg->threadgroupMemoryDataSize());
+                    }
                     break;
                 default:
                     break;
@@ -596,7 +649,8 @@ CachedPipeline PipelineCache::get_or_create(
         required_buffer_count,
         required_texture_count,
         required_sampler_count,
-        required_threadgroup_memory_mask
+        required_threadgroup_memory_mask,
+        required_threadgroup_memory_min_bytes
     };
     cache_[key] = cached;
     return cached;

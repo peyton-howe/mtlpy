@@ -36,6 +36,7 @@ Pipeline::Pipeline(MTL::ComputePipelineState* state, MTL::CommandQueue* queue,
                     uint32_t required_buffer_count, uint32_t required_texture_count,
                     uint32_t required_sampler_count,
                     uint32_t required_threadgroup_memory_mask,
+                    const std::array<size_t, 31>& required_threadgroup_memory_min_bytes,
                     size_t   max_threadgroup_memory_length)
     : state_(state), queue_(queue),
       queue_state_(std::move(queue_state)),
@@ -45,6 +46,7 @@ Pipeline::Pipeline(MTL::ComputePipelineState* state, MTL::CommandQueue* queue,
       required_texture_count_(required_texture_count),
       required_sampler_count_(required_sampler_count),
       required_threadgroup_memory_mask_(required_threadgroup_memory_mask),
+      required_threadgroup_memory_min_bytes_(required_threadgroup_memory_min_bytes),
       max_threadgroup_memory_length_(max_threadgroup_memory_length)
 {}
 
@@ -172,8 +174,13 @@ std::pair<double, double> Pipeline::run(
         // Validate dynamic threadgroup memory bindings before touching any Metal
         // encoder: Metal aborts if length is not a multiple of 16 bytes or if
         // static + dynamic threadgroup memory exceeds maxThreadgroupMemoryLength.
+        // Track remaining budget by subtraction rather than summing len into
+        // size_t so huge values (e.g. {0: 2^63, 1: 2^63}) can never wrap mod 2^64.
         uint32_t provided_tg_mask = 0;
-        size_t total_dynamic_tg_bytes = 0;
+        const size_t static_tg = (size_t)state_->staticThreadgroupMemoryLength();
+        size_t remaining_tg_bytes = (max_threadgroup_memory_length_ > static_tg)
+            ? (max_threadgroup_memory_length_ - static_tg)
+            : 0;
         for (const auto& [idx, len] : threadgroup_memory) {
             if (idx >= 31) {
                 throw std::invalid_argument(
@@ -189,8 +196,23 @@ std::pair<double, double> Pipeline::run(
                 throw std::invalid_argument(
                     "Duplicate threadgroup_memory binding for index " + std::to_string(idx));
             }
+            const size_t min_bytes = required_threadgroup_memory_min_bytes_[idx];
+            if (min_bytes > 0 && len < min_bytes) {
+                throw std::invalid_argument(
+                    "threadgroup_memory length at index " + std::to_string(idx) +
+                    " (" + std::to_string(len) + " bytes) is smaller than the kernel's "
+                    "minimum argument size (" + std::to_string(min_bytes) + " bytes)");
+            }
+            if (max_threadgroup_memory_length_ > 0 && len > remaining_tg_bytes) {
+                throw std::invalid_argument(
+                    "Total threadgroup memory exceeds device max_threadgroup_memory_length (" +
+                    std::to_string(max_threadgroup_memory_length_) + " bytes; " +
+                    std::to_string(static_tg) + " static bytes + dynamic allocation including " +
+                    std::to_string(len) + " bytes at index " + std::to_string(idx) + ")");
+            }
             provided_tg_mask |= (1u << idx);
-            total_dynamic_tg_bytes += len;
+            if (max_threadgroup_memory_length_ > 0)
+                remaining_tg_bytes -= len;
         }
         const uint32_t missing_tg_mask = required_threadgroup_memory_mask_ & ~provided_tg_mask;
         if (missing_tg_mask != 0) {
@@ -203,17 +225,6 @@ std::pair<double, double> Pipeline::run(
                 "was passed for index " + std::to_string(first_missing) +
                 " to run() -- pass threadgroup_memory=<bytes> (or a list/dict of lengths)."
             );
-        }
-        if (max_threadgroup_memory_length_ > 0) {
-            const size_t static_tg = (size_t)state_->staticThreadgroupMemoryLength();
-            if (static_tg + total_dynamic_tg_bytes > max_threadgroup_memory_length_) {
-                throw std::invalid_argument(
-                    "Total threadgroup memory (" + std::to_string(static_tg) +
-                    " static + " + std::to_string(total_dynamic_tg_bytes) +
-                    " dynamic = " + std::to_string(static_tg + total_dynamic_tg_bytes) +
-                    " bytes) exceeds device max_threadgroup_memory_length (" +
-                    std::to_string(max_threadgroup_memory_length_) + " bytes)");
-            }
         }
 
         // Resolved before either branch below ever touches a Metal encoder:

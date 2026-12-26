@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections.abc import Mapping
+import operator
 import numpy as np
 from .binary_archive import BinaryArchive
 from .buffer import Buffer
@@ -85,30 +86,33 @@ def _normalize_constants(constants: Mapping | None) -> list[tuple]:
     for key, val in constants.items():
         if isinstance(key, bool):
             raise TypeError("Function constant key must be str (name) or non-negative int (index), not bool")
-        if isinstance(key, int):
-            if key < 0 or key > 0xFFFFFFFF:
-                raise ValueError(f"Function constant index must be a non-negative 32-bit int, got {key}")
-            has_index, index, name = True, key, ""
-        elif isinstance(key, str):
+        if isinstance(key, str):
             if not key:
                 raise ValueError("Function constant name cannot be empty")
             has_index, index, name = False, 0, key
         else:
-            raise TypeError(
-                f"Function constant key must be str (name) or int (index), got {type(key).__name__}"
-            )
+            try:
+                key_idx = operator.index(key)
+            except TypeError:
+                raise TypeError(
+                    f"Function constant key must be str (name) or int (index), got {type(key).__name__}"
+                ) from None
+            if key_idx < 0 or key_idx > 0xFFFFFFFF:
+                raise ValueError(f"Function constant index must be a non-negative 32-bit int, got {key_idx}")
+            has_index, index, name = True, key_idx, ""
 
         # Explicit NumPy scalar or array -> exact Metal DataType + packed bytes.
         if isinstance(val, (np.generic, np.ndarray)):
-            arr = np.ascontiguousarray(val)
-            if arr.ndim == 0:
+            if isinstance(val, np.generic) or val.ndim == 0:
+                arr = np.ascontiguousarray(val).reshape(1)
                 lanes = 1
-            elif arr.ndim == 1 and 1 <= arr.shape[0] <= 4:
+            elif val.ndim == 1 and 1 <= val.shape[0] <= 4:
+                arr = np.ascontiguousarray(val)
                 lanes = arr.shape[0]
             else:
                 raise ValueError(
                     f"NumPy function constant {key!r} must be a scalar or 1D array of length 1..4, "
-                    f"got shape {arr.shape}"
+                    f"got shape {val.shape}"
                 )
             if arr.dtype not in _MTL_CONSTANT_DATA_TYPES:
                 hint = (
@@ -118,11 +122,16 @@ def _normalize_constants(constants: Mapping | None) -> list[tuple]:
                 )
                 raise TypeError(f"Unsupported function constant dtype {arr.dtype} for {key!r}{hint}")
             dt_code = _MTL_CONSTANT_DATA_TYPES[arr.dtype][lanes - 1]
-            out.append((has_index, index, name, dt_code, arr.tobytes(), 0, [], []))
+            raw_bytes = arr.tobytes()
+            if lanes == 3:
+                # Pad 3-lane Metal vectors to 4 lanes so setConstantValue cannot
+                # over-read a 16-byte/4-byte/32-byte MSL 3-vector slot.
+                raw_bytes += b"\x00" * arr.dtype.itemsize
+            out.append((has_index, index, name, dt_code, raw_bytes, 0, [], []))
             continue
 
-        # Plain Python scalar or sequence of 1..4 Python scalars.
-        if isinstance(val, (bool, int, float)):
+        # Plain Python scalar or sequence of 1..4 plain Python scalars.
+        if type(val) in (bool, int, float):
             elems = (val,)
         elif isinstance(val, (tuple, list)):
             if not (1 <= len(val) <= 4):
@@ -130,6 +139,11 @@ def _normalize_constants(constants: Mapping | None) -> list[tuple]:
                     f"Sequence function constant {key!r} must have length 1..4, got {len(val)}"
                 )
             elems = tuple(val)
+            if any(isinstance(x, np.generic) for x in elems):
+                raise TypeError(
+                    f"Function constant {key!r} sequence contains NumPy scalar(s); "
+                    "pass a 1D np.ndarray with an explicit dtype instead"
+                )
         else:
             raise TypeError(
                 f"Unsupported function constant value type {type(val).__name__} for {key!r}; "
@@ -143,9 +157,11 @@ def _normalize_constants(constants: Mapping | None) -> list[tuple]:
         elif all(isinstance(x, int) for x in elems):
             if any(x > 0x7FFFFFFFFFFFFFFF or x < -0x8000000000000000 for x in elems):
                 if all(0 <= x <= 0xFFFFFFFFFFFFFFFF for x in elems):
-                    arr = np.array(elems, dtype=np.uint64)
-                    dt_code = _MTL_CONSTANT_DATA_TYPES[np.dtype(np.uint64)][len(elems) - 1]
-                    out.append((has_index, index, name, dt_code, arr.tobytes(), 0, [], []))
+                    # Encode uint64 values as untyped_kind=3 (bit-cast to int64)
+                    # so C++ still checks against the shader's declared type
+                    # (giving "out of range" for uint, or converting to float).
+                    bits = [x - (1 << 64) if x >= (1 << 63) else x for x in elems]
+                    out.append((has_index, index, name, 0, b"", 3, bits, []))
                 else:
                     raise OverflowError(f"Function constant {key!r} integer value out of 64-bit range")
             else:
@@ -411,8 +427,10 @@ class Device:
         matched and range-checked against the shader's declared Metal type
         (e.g. uint vs int, half vs float). NumPy scalars and 1D arrays of
         length 1-4 (bool, int8/16/32/64, uint8/16/32/64, float16, float32)
-        bind with their exact Metal DataType. Distinct constant bindings are
-        cached separately in PipelineCache."""
+        bind with their exact Metal DataType. Only constants active in
+        function_name may be passed (unused or misspelled constants raise
+        ValueError). Distinct constant bindings are cached separately in
+        PipelineCache."""
         raw_constants = _normalize_constants(constants)
         raw = self._dev.compile(
             source,

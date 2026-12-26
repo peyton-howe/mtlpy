@@ -286,6 +286,8 @@ kernel void reverse_tile(
 }
 """
 pipe = device.compile(source, "reverse_tile", constants={"SCALE_OUT": True, "FACTOR": 2.0})
+a = device.buffer(np.arange(128, dtype=np.float32))
+b = device.empty(128, np.float32)
 pipe.run([a, b], grid=128, threadgroup=32, threadgroup_memory=32 * 4)
 ```
 

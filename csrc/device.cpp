@@ -136,6 +136,7 @@ Pipeline* Device::compile(const std::string& source, const std::string& function
                          cached.required_buffer_count,
                          cached.required_texture_count, cached.required_sampler_count,
                          cached.required_threadgroup_memory_mask,
+                         cached.required_threadgroup_memory_min_bytes,
                          (size_t)device_->maxThreadgroupMemoryLength());
 }
 

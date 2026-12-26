@@ -25,6 +25,7 @@ public:
              uint32_t required_texture_count = 0,
              uint32_t required_sampler_count = 0,
              uint32_t required_threadgroup_memory_mask = 0,
+             const std::array<size_t, 31>& required_threadgroup_memory_min_bytes = {},
              size_t   max_threadgroup_memory_length = 0);
 
     // Buffers, textures, and samplers occupy independent binding namespaces
@@ -100,6 +101,7 @@ private:
     uint32_t                           required_texture_count_;
     uint32_t                           required_sampler_count_;
     uint32_t                           required_threadgroup_memory_mask_;
+    std::array<size_t, 31>             required_threadgroup_memory_min_bytes_;
     size_t                             max_threadgroup_memory_length_;
 
     MTL::Size compute_threadgroup_size(const std::array<uint32_t, 3>& grid) const;
