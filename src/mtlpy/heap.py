@@ -4,7 +4,12 @@ import numpy as np
 from .buffer import Buffer
 from .texture import Texture
 from . import utils
-from .utils import StorageMode, TEXTURE_USAGE_SHADER_READ, TEXTURE_USAGE_SHADER_WRITE
+from .utils import (
+    StorageMode,
+    TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
+    TEXTURE_USAGE_SHADER_READ,
+    TEXTURE_USAGE_SHADER_WRITE,
+)
 
 
 class Heap:
@@ -132,7 +137,9 @@ class Heap:
         return Buffer(raw, dt, shape, self._device)
 
     def empty_texture(self, shape: tuple[int, ...], pixel_format: str, *,
-                       readable: bool = True, writable: bool = True) -> Texture:
+                       readable: bool = True, writable: bool = True,
+                       mipmapped: bool = False, mipmap_levels: int | None = None,
+                       pixel_format_view: bool = False) -> Texture:
         """Same as Device.empty_texture(), but sub-allocated from this Heap
         -- no private= param: this Heap's storage mode applies to every
         resource on it, same as Heap.buffer()."""
@@ -148,11 +155,16 @@ class Heap:
         width  = shape[-1]
         height = shape[-2] if dims >= 2 else 1
         depth  = shape[-3] if dims >= 3 else 1
+        levels = utils.resolve_mipmap_levels(
+            dims, width, height, depth, mipmapped=mipmapped, mipmap_levels=mipmap_levels
+        )
         usage = (TEXTURE_USAGE_SHADER_READ if readable else 0) | \
-                (TEXTURE_USAGE_SHADER_WRITE if writable else 0)
-        raw = self._heap.new_texture(dims, info.mtl_value, width, height, depth, usage)
+                (TEXTURE_USAGE_SHADER_WRITE if writable else 0) | \
+                (TEXTURE_USAGE_PIXEL_FORMAT_VIEW if pixel_format_view else 0)
+        raw = self._heap.new_texture(dims, info.mtl_value, width, height, depth, usage, levels)
         return Texture(raw, dims, pixel_format, width, height, depth, self._device,
-                        readable=readable, writable=writable)
+                        readable=readable, writable=writable,
+                        mipmap_level_count=levels, pixel_format_view=pixel_format_view)
 
     def __repr__(self) -> str:
         return (f"Heap(size={self.size}, used_size={self.used_size}, "

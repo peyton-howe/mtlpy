@@ -90,11 +90,17 @@ there's no copy between CPU and GPU views of the same allocation —
 (accessing `.contents` is a true zero-copy, writable view; writing new data
 into it via `buf.contents[:] = arr` is still a real memcpy from `arr`'s own
 memory, same as it would be for any destination). This zero-copy, writable
-view only holds for the default `SHARED` storage — for `PRIVATE`/`MANAGED`
-buffers, which have no CPU-visible memory to view directly, `.contents`
-transparently materializes a **read-only snapshot** copy instead (writing
-into it raises `ValueError` rather than silently doing nothing); see
-`Buffer.to_storage()` to convert a `Buffer` between storage modes.
+view only holds for the default `SHARED` storage — for `MANAGED` buffers,
+`.contents` synchronizes GPU writes in place via `synchronizeResource` and
+returns an independent **read-only snapshot** (no second Metal buffer allocation
+or GPU blit copy), and for `PRIVATE` buffers (which have no CPU-visible memory),
+`.contents` transparently materializes a **read-only snapshot** copy via
+`to_storage()` (writing into either raises `ValueError` rather than silently
+doing nothing). Use `Buffer.write()` to write CPU data into any storage mode
+(automatically calling `didModifyRange` on `MANAGED`), `Buffer.synchronize()` /
+`Device.synchronize_resource()` / `Buffer.did_modify_range()` for explicit
+`MANAGED` synchronization, and `Buffer.to_storage()` to convert between storage
+modes.
 
 ## Features
 
@@ -437,28 +443,36 @@ A few things that differ from `Buffer`:
   CPU-visible memory is a tightly packed array the way a Shared-storage
   `Buffer`'s is (rows can be padded/tiled internally), so there's no
   `Buffer.contents` equivalent. `.upload()`/`.download()` (and `.numpy()`/
-  `__array__`, which call `.download()`) are genuine copies via
-  `MTL::Texture`'s `replaceRegion`/`getBytes`.
+  `__array__`, which call `.download()`) stage through an internal `Heap`-backed
+  `Buffer` and run a GPU blit (see [Moving data in and out of a
+  Texture](#moving-data-in-and-out-of-a-texture) below).
 - **`shape` excludes the channel count on input, includes it on output.**
   `device.empty_texture(shape, pixel_format)` takes a *spatial* shape only
   -- `(width,)`, `(height, width)`, or `(depth, height, width)` -- with
   channel count implied by `pixel_format` (`"rgba8Unorm"` is 4-channel,
   `"r32Float"` is 1-channel). `Texture.shape` (and what `.download()`
   returns) appends a trailing channel dim when `channels > 1`, matching
-  common image-array conventions. `empty_texture` raises if a 3-element
-  `shape` looks like it still has that channel axis attached (its last
-  element equals the format's channel count) -- if you have an `(H, W, C)`
-  array, either use `device.texture(data, pixel_format)` (which strips it
-  for you) or pass `shape[:-1]`.
-- **Pixel formats, not dtypes.** A small, deliberately non-exhaustive set
-  covering 8-bit and float image data (Metal defines 100+ pixel formats,
-  most for graphics rather than compute): `r8Unorm`, `rgba8Unorm`,
-  `r16Float`, `rgba16Float`, `r32Float`, `rgba32Float`, `r32Uint`,
-  `rgba32Uint` (`src/mtlpy/utils.py`). `Unorm` formats store small integers
-  but kernels read/write them as `float` in `[0, 1]` -- Metal normalizes
-  automatically; `shader.texture_type(dims, msl_scalar_type, access)`
-  generates the right MSL type string (`texture2d<float, access::sample>`,
-  etc.) if you don't want to hand-write it.
+  common image-array conventions. If you already have an `(H, W, C)` array,
+  use `device.texture(data, pixel_format)` (which strips the channel axis
+  automatically) or pass `data.shape[:-1]` to `empty_texture`.
+- **Pixel formats, not dtypes.** 41 color pixel formats covering 8-, 16-, and
+  32-bit `R`, `RG`, and `RGBA` layouts (plus 8-bit `bgra8Unorm` and
+  `bgra8Unorm_srgb`) across `Unorm`, `Unorm_srgb`, `Snorm`, `Uint`, `Sint`,
+  and `Float` (`src/mtlpy/utils.py`). `Unorm`/`Snorm` formats store integers
+  but kernels read/write them as normalized `float` (`[0, 1]` or `[-1, 1]`);
+  `shader.texture_type(dims, msl_scalar_type, access)` generates the right MSL
+  type string (`texture2d<float, access::sample>`, etc.) if you don't want to
+  hand-write it.
+- **Mipmaps and zero-copy views.** Pass `mipmapped=True` (full mip chain) or
+  `mipmap_levels=N` to `empty_texture()` / `texture()` / `Heap.empty_texture()`
+  for 2D/3D textures, then call `tex.generate_mipmaps()` (or
+  `device.generate_mipmaps(tex)`) to populate mip levels on the GPU, and
+  `tex.upload(data, level=k)` / `tex.download(level=k)` / `tex.mip_shape(k)`
+  to access individual levels. `tex.view(pixel_format=..., levels=...)` creates
+  zero-copy mip slices or pixel-format views: linear ↔ sRGB views
+  (`rgba8Unorm` ↔ `rgba8Unorm_srgb`) work without any extra usage flag, while
+  other same-size reinterpretations (e.g. `r32Float` ↔ `r32Uint`) require
+  creating the source texture with `pixel_format_view=True`.
 
 ### Moving data in and out of a Texture
 
@@ -504,16 +518,16 @@ throughput" below):
 
 | Direction | Method | Mechanism | Notes |
 |---|---|---|---|
-| `Buffer` -> Texture | `tex.upload_from_buffer(buf)` / `device.blit_upload_texture(buf, tex)` | GPU blit | What `.upload()` uses internally, exposed directly so you can supply (and reuse) your own `Buffer` instead of the auto-managed internal one |
-| Texture -> `Buffer` | `tex.download_to_buffer(buf)` / `device.blit_download_texture(tex, buf)` | GPU blit | What `.download()` uses internally, exposed directly so you can supply (and reuse) your own `Buffer`. Works on any pixel format (`Unorm` included) and storage mode, including a texture created with `readable=False` (`to_buffer()` below requires `readable=True`) |
-| Texture -> `Buffer` | `tex.to_buffer()` | GPU compute kernel | Requires `readable=True` (the copy kernel does `texture.read()`); use this if you want a compute-kernel-based readback specifically, otherwise `download_to_buffer()` above is generally faster (no pipeline dispatch) |
-| Texture -> Texture | `src.copy_to(dst)` | GPU blit | Works on any pixel format (including `Unorm`) and any `Shared`/`Private` combination -- e.g. copying a `Shared` texture you populated with `.upload()` into a `Private` one before a hot compute loop |
+| `Buffer` fill | `buf.fill(value, offset=, size_bytes=)` / `device.fill_buffer(buf, ...)` | GPU blit | Hardware byte-fill (`MTLBlitCommandEncoder::fillBuffer`) for any storage mode including `PRIVATE` |
+| `Buffer` -> `Buffer` | `device.copy_buffer(src, dst, src_offset=, dst_offset=, size_bytes=)` | GPU blit | Hardware copy between any storage modes and byte ranges |
+| `Buffer` -> Texture | `tex.upload_from_buffer(buf, offset=, level=, origin=, size=)` / `device.blit_upload_texture(buf, tex, ...)` | GPU blit | Supports full mip levels or partial NumPy-order `(y, x)` / `(z, y, x)` sub-regions |
+| Texture -> `Buffer` | `tex.download_to_buffer(buf, offset=, level=, origin=, size=)` / `device.blit_download_texture(tex, buf, ...)` | GPU blit | Works on any pixel format (`Unorm`/`Snorm`/sRGB included), storage mode, or `readable=False`, including partial sub-regions and mip levels |
+| Texture -> `Buffer` | `tex.to_buffer()` | GPU compute kernel | Requires `readable=True` (the copy kernel does `texture.read()`); otherwise `download_to_buffer()` above is faster (no pipeline dispatch) |
+| Texture -> Texture | `src.copy_to(dst, src_origin=, dst_origin=, size=, src_level=, dst_level=)` / `device.copy_texture(...)` | GPU blit | Full-texture or partial region/mip-level copy across any pixel format and `Shared`/`Private` combination |
+| Mipmap generation | `tex.generate_mipmaps()` / `device.generate_mipmaps(tex)` | GPU blit | Generates mip levels `1..N-1` from level `0` on the GPU for filterable formats |
+| Managed sync & write | `buf.write(data, offset=)` / `buf.synchronize()` / `device.synchronize_resource(buf)` / `buf.did_modify_range(...)` | GPU blit / CPU mirror | CPU writes across all storage modes (auto-flushing `MANAGED` via `didModifyRange`) and explicit GPU→CPU synchronization |
 
-`empty_texture(..., readable=, writable=, private=)` controls usage flags
-and storage mode at creation. `private=True` (`MTLStorageModePrivate`,
-GPU-only memory) doesn't restrict `.upload()`/`.download()` or any
-`Buffer`-mediated method -- all are blit-based, and a blit doesn't care
-about storage mode.
+`empty_texture(..., readable=, writable=, private=, mipmapped=, mipmap_levels=, pixel_format_view=)` controls usage flags, storage mode, and mipmap allocation at creation. `private=True` (`MTLStorageModePrivate`, GPU-only memory) doesn't restrict `.upload()`/`.download()` or any `Buffer`-mediated method -- all are blit-based, and a blit doesn't care about storage mode.
 
 ## Reusing buffers in a hot loop
 

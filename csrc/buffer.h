@@ -28,23 +28,20 @@ public:
     // otherwise, since MTL::Buffer::contents() is nullptr for Private
     // storage, and a Managed buffer's CPU-side copy isn't guaranteed to be
     // in sync with the GPU's without an explicit blit-encoder
-    // synchronizeResource() first. Device::copy_buffer() (blit-copy into a
-    // fresh Shared buffer) is the storage-mode-agnostic way to read a
-    // non-Shared Buffer's contents -- see Buffer.to_storage() in buffer.py,
-    // which every public CPU-reading path (contents/.numpy()/__dlpack__)
-    // goes through first, so this should never actually throw for a caller
-    // going through the public Python API. It's a C++-level backstop for
-    // anyone touching this class directly (a future native binding, or
-    // Python code that reaches into the private `_buf` handle) -- as such
-    // it throws a plain std::runtime_error (-> Python RuntimeError), not
-    // the BufferError Buffer.__dlpack__ raises for the same underlying
-    // condition on the public API: that's a deliberate, not accidental,
-    // difference -- BufferError is the Python-idiomatic type for a
-    // buffer-protocol-shaped failure (matches this project's existing
-    // __dlpack__ convention), while RuntimeError is this codebase's
-    // blanket convention for C++-thrown validation everywhere else (see
-    // e.g. Texture::upload()/download()'s equivalent storage-mode guards).
+    // synchronizeResource() first. Private buffers read via
+    // Device::copy_buffer() (Buffer.to_storage()), while Managed buffers
+    // synchronize in place via Device::synchronize_buffer() and read through
+    // managed_contents_ptr() below. This guard is a C++-level backstop for
+    // callers touching _buf directly (throwing std::runtime_error -> Python
+    // RuntimeError, while Buffer.__dlpack__ raises BufferError on the public
+    // API).
     void*        contents_ptr() const;
+    // CPU pointer for a Managed-storage buffer (caller must synchronize GPU->CPU
+    // via Device::synchronize_buffer before reading). Throws if not Managed.
+    void*        managed_contents_ptr() const;
+    // Notifies Metal that CPU wrote [offset, offset + size_bytes) in a Managed
+    // buffer (no-op for Shared, throws for Private or out-of-range).
+    void         did_modify_range(size_t offset, size_t size_bytes);
     size_t       size_bytes()   const { return size_bytes_; }
     uint32_t     storage_mode() const { return storage_mode_; }
     MTL::Buffer* mtl()          const { return buf_; }

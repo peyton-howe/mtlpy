@@ -108,6 +108,7 @@ NB_MODULE(_mtlpy, m) {
              nb::arg("dims"), nb::arg("pixel_format"),
              nb::arg("width"), nb::arg("height"), nb::arg("depth"),
              nb::arg("usage"), nb::arg("private_storage"),
+             nb::arg("mipmap_levels") = 1,
              nb::rv_policy::take_ownership,
              nb::keep_alive<0, 1>())   // keep Device alive while Texture is alive
         .def("blit_upload_texture", &Device::blit_upload_texture,
@@ -116,8 +117,18 @@ NB_MODULE(_mtlpy, m) {
              // Same rationale as Pipeline::run's GIL release above -- this
              // blocks on waitUntilCompleted() when wait=True.
              nb::call_guard<nb::gil_scoped_release>())
+        .def("blit_upload_texture_region", &Device::blit_upload_texture_region,
+             nb::arg("buf"), nb::arg("offset"), nb::arg("tex"),
+             nb::arg("level"), nb::arg("origin"), nb::arg("size"),
+             nb::arg("bytes_per_row"), nb::arg("bytes_per_image"), nb::arg("wait"),
+             nb::call_guard<nb::gil_scoped_release>())
         .def("blit_download_texture", &Device::blit_download_texture,
              nb::arg("tex"), nb::arg("buf"), nb::arg("offset"),
+             nb::arg("bytes_per_row"), nb::arg("bytes_per_image"), nb::arg("wait"),
+             nb::call_guard<nb::gil_scoped_release>())
+        .def("blit_download_texture_region", &Device::blit_download_texture_region,
+             nb::arg("tex"), nb::arg("level"), nb::arg("origin"), nb::arg("size"),
+             nb::arg("buf"), nb::arg("offset"),
              nb::arg("bytes_per_row"), nb::arg("bytes_per_image"), nb::arg("wait"),
              nb::call_guard<nb::gil_scoped_release>())
         .def("optimize_texture_for_gpu_access", &Device::optimize_texture_for_gpu_access,
@@ -126,9 +137,23 @@ NB_MODULE(_mtlpy, m) {
         .def("copy_texture", &Device::copy_texture,
              nb::arg("src"), nb::arg("dst"), nb::arg("wait"),
              nb::call_guard<nb::gil_scoped_release>())
+        .def("copy_texture_region", &Device::copy_texture_region,
+             nb::arg("src"), nb::arg("src_level"), nb::arg("src_origin"), nb::arg("size"),
+             nb::arg("dst"), nb::arg("dst_level"), nb::arg("dst_origin"), nb::arg("wait"),
+             nb::call_guard<nb::gil_scoped_release>())
         .def("copy_buffer", &Device::copy_buffer,
              nb::arg("src"), nb::arg("src_offset"), nb::arg("dst"), nb::arg("dst_offset"),
              nb::arg("size_bytes"), nb::arg("wait"),
+             nb::call_guard<nb::gil_scoped_release>())
+        .def("fill_buffer", &Device::fill_buffer,
+             nb::arg("buf"), nb::arg("value"), nb::arg("offset"),
+             nb::arg("size_bytes"), nb::arg("wait"),
+             nb::call_guard<nb::gil_scoped_release>())
+        .def("generate_mipmaps", &Device::generate_mipmaps,
+             nb::arg("tex"), nb::arg("wait"),
+             nb::call_guard<nb::gil_scoped_release>())
+        .def("synchronize_buffer", &Device::synchronize_buffer,
+             nb::arg("buf"), nb::arg("wait"),
              nb::call_guard<nb::gil_scoped_release>())
         .def("create_sampler", &Device::create_sampler,
              nb::arg("linear"), nb::arg("repeat"),
@@ -194,6 +219,11 @@ NB_MODULE(_mtlpy, m) {
         .def_prop_ro("data_ptr", [](const Buffer& b) {
             return reinterpret_cast<uintptr_t>(b.contents_ptr());
         })
+        .def_prop_ro("managed_data_ptr", [](const Buffer& b) {
+            return reinterpret_cast<uintptr_t>(b.managed_contents_ptr());
+        })
+        .def("did_modify_range", &Buffer::did_modify_range,
+             nb::arg("offset"), nb::arg("size_bytes"))
         .def_prop_ro("mtl_ptr", [](const Buffer& b) {
             // The id<MTLBuffer> handle itself (metal-cpp's MTL::Buffer* IS
             // the id, see csrc/mps/kernels.mm's bridge_device comment), not
@@ -294,7 +324,7 @@ NB_MODULE(_mtlpy, m) {
         .def("new_texture", &Heap::new_texture,
              nb::arg("dims"), nb::arg("pixel_format"),
              nb::arg("width"), nb::arg("height"), nb::arg("depth"),
-             nb::arg("usage"),
+             nb::arg("usage"), nb::arg("mipmap_levels") = 1,
              nb::rv_policy::take_ownership,
              nb::keep_alive<0, 1>())   // keep Heap alive while Texture is alive
         .def_prop_ro("size", &Heap::size)
@@ -336,11 +366,16 @@ NB_MODULE(_mtlpy, m) {
             t.download(PyBytes_AS_STRING(obj), bytes_per_row, bytes_per_image);
             return result;
         }, nb::arg("nbytes"), nb::arg("bytes_per_row"), nb::arg("bytes_per_image"))
-        .def_prop_ro("width",  &Texture::width)
-        .def_prop_ro("height", &Texture::height)
-        .def_prop_ro("depth",  &Texture::depth)
-        .def_prop_ro("dims",   &Texture::dims)
-        .def_prop_ro("is_private", &Texture::is_private)
+        .def_prop_ro("width",              &Texture::width)
+        .def_prop_ro("height",             &Texture::height)
+        .def_prop_ro("depth",              &Texture::depth)
+        .def_prop_ro("dims",               &Texture::dims)
+        .def_prop_ro("mipmap_level_count", &Texture::mipmap_level_count)
+        .def_prop_ro("is_private",         &Texture::is_private)
+        .def("new_view", &Texture::new_view,
+             nb::arg("pixel_format"), nb::arg("level_start"), nb::arg("level_count"),
+             nb::rv_policy::take_ownership,
+             nb::keep_alive<0, 1>())
         .def_prop_ro("mtl_ptr", [](const Texture& t) {
             // The id<MTLTexture> handle itself -- raw, non-owning (this
             // Texture's destructor still owns the real release()). Unlike

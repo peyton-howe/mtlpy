@@ -28,7 +28,7 @@ MTL::Region region_for(uint32_t dims, uint32_t width, uint32_t height, uint32_t 
 
 Texture::Texture(MTL::Device* device, uint32_t dims, uint32_t pixel_format,
                   uint32_t width, uint32_t height, uint32_t depth,
-                  uint32_t usage, bool private_storage)
+                  uint32_t usage, bool private_storage, uint32_t mipmap_levels)
     : dims_(dims), is_private_(private_storage)
 {
     PoolGuard guard;
@@ -37,6 +37,10 @@ Texture::Texture(MTL::Device* device, uint32_t dims, uint32_t pixel_format,
     // invalid dims, and doing that after MTL::TextureDescriptor::alloc()
     // would leak the descriptor on the way out.
     MTL::TextureType type = texture_type_for(dims);
+    if (mipmap_levels == 0)
+        throw std::invalid_argument("mipmap_levels must be >= 1");
+    if (dims == 1 && mipmap_levels > 1)
+        throw std::invalid_argument("1D textures cannot have mipmap_levels > 1");
 
     auto* desc = MTL::TextureDescriptor::alloc()->init();
     desc->setTextureType(type);
@@ -44,6 +48,7 @@ Texture::Texture(MTL::Device* device, uint32_t dims, uint32_t pixel_format,
     desc->setWidth(width);
     desc->setHeight(dims >= 2 ? height : 1);
     desc->setDepth(dims >= 3 ? depth : 1);
+    desc->setMipmapLevelCount(mipmap_levels);
     desc->setStorageMode(private_storage ? MTL::StorageModePrivate : MTL::StorageModeShared);
     desc->setUsage(usage);
 
@@ -86,8 +91,29 @@ void Texture::download(void* bytes, size_t bytes_per_row, size_t bytes_per_image
     tex_->getBytes(bytes, bytes_per_row, bytes_per_image, region, /*level=*/0, /*slice=*/0);
 }
 
-uint32_t Texture::width()  const { return (uint32_t)tex_->width(); }
-uint32_t Texture::height() const { return (uint32_t)tex_->height(); }
-uint32_t Texture::depth()  const { return (uint32_t)tex_->depth(); }
+uint32_t Texture::width()              const { return (uint32_t)tex_->width(); }
+uint32_t Texture::height()             const { return (uint32_t)tex_->height(); }
+uint32_t Texture::depth()              const { return (uint32_t)tex_->depth(); }
+uint32_t Texture::mipmap_level_count() const { return (uint32_t)tex_->mipmapLevelCount(); }
+
+Texture* Texture::new_view(uint32_t pixel_format, uint32_t level_start, uint32_t level_count) const {
+    const uint32_t total_levels = mipmap_level_count();
+    if (level_count == 0 || level_start >= total_levels || level_count > total_levels - level_start) {
+        throw std::invalid_argument(
+            "Invalid mipmap level range (" + std::to_string(level_start) + ", count=" +
+            std::to_string(level_count) + ") for texture with " +
+            std::to_string(total_levels) + " level(s)");
+    }
+    PoolGuard guard;
+    auto* view = tex_->newTextureView(
+        static_cast<MTL::PixelFormat>(pixel_format),
+        tex_->textureType(),
+        NS::Range::Make(level_start, level_count),
+        NS::Range::Make(0, 1)
+    );
+    if (!view)
+        throw std::runtime_error("Failed to create Metal texture view (incompatible pixel format or usage)");
+    return new Texture(view, dims_, is_private_);
+}
 
 } // namespace mtlpy

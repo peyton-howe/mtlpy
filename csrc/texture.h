@@ -32,7 +32,7 @@ public:
     // of upload()/download(), which Metal rejects on Private storage.
     Texture(MTL::Device* device, uint32_t dims, uint32_t pixel_format,
             uint32_t width, uint32_t height, uint32_t depth,
-            uint32_t usage, bool private_storage);
+            uint32_t usage, bool private_storage, uint32_t mipmap_levels = 1);
 
     // Wraps an already-allocated MTL::Texture* (e.g. from MTL::Heap::newTexture,
     // see Heap::new_texture() in heap.cpp) -- takes ownership. is_private
@@ -51,11 +51,15 @@ public:
     void upload(const void* bytes, size_t bytes_per_row, size_t bytes_per_image);
     void download(void* bytes, size_t bytes_per_row, size_t bytes_per_image) const;
 
-    uint32_t width()  const;
-    uint32_t height() const;
-    uint32_t depth()  const;
-    uint32_t dims()   const { return dims_; }
-    bool     is_private() const { return is_private_; }
+    uint32_t width()              const;
+    uint32_t height()             const;
+    uint32_t depth()              const;
+    uint32_t mipmap_level_count() const;
+    uint32_t dims()               const { return dims_; }
+    bool     is_private()         const { return is_private_; }
+
+    // Zero-copy view over a subset of mip levels and/or compatible pixel format.
+    Texture* new_view(uint32_t pixel_format, uint32_t level_start, uint32_t level_count) const;
 
     MTL::Texture* mtl() const { return tex_; }
 
