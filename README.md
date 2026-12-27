@@ -70,7 +70,7 @@ src/mtlpy/          Python package (src layout, for PyPI)
   sync.py               Queue, Event, SharedEvent, SharedEventHandle, Fence: advanced synchronization
   binary_archive.py     BinaryArchive: explicit user-managed pipeline archive
   capture.py             Capture, CaptureScope: GPU frame capture
-  operators.py          sqrt/cos/sin/tan/exp/log, sum/max/min/mean reductions
+  operators.py          add/sub/mul/div, sqrt/cos/sin/tan/exp/log, clip, where, axis-aware reductions & argmax/argmin
   shader.py             Generates Metal Shading Language source per dtype/texture type
   utils.py              NumPy dtype <-> Metal type/pixel format mapping
 tests/               pytest suite
@@ -106,16 +106,20 @@ modes.
 
 - **Elementwise operators**: `+`, `-`, `*`, `/`, unary `-`, and in-place
   `+=`/`-=`/`*=`/`/=` (which dispatch in-place, into the same `Buffer`, with
-  no extra allocation) on `Buffer` — each also works with a NumPy/Python
-  scalar on either side (`buf + 5.0`, `5.0 - buf`), not just `Buffer op
-  Buffer`. Plus `sqrt`, `cos`, `sin`, `tan`, `exp`, `log`, and `astype` for
-  dtype conversion.
-- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` (against another `Buffer`
-  or a scalar) return a `bool` `Buffer`, matching NumPy's `ndarray`
-  convention — which also makes `Buffer` unhashable, same tradeoff NumPy
-  makes.
-- **Reductions**: `operators.sum`/`max`/`min`/`mean` — an O(log n) multi-pass
-  tree reduction returning a plain Python scalar.
+  no extra output allocation) on `Buffer` — supporting NumPy-style broadcasting
+  across `Buffer` shapes as well as scalars on either side (`buf + 5.0`,
+  `5.0 - buf`). Plus functional `operators.add`/`sub`/`mul`/`div`,
+  `sqrt`/`cos`/`sin`/`tan`/`exp`/`log`, `clip`, and `where` (all accepting an
+  optional `out=` `Buffer` to avoid allocating the output buffer in hot loops),
+  and `Buffer.astype` for dtype conversion.
+- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` (broadcast-aware across
+  `Buffer`s or against a scalar) return a `bool` `Buffer`, matching NumPy's
+  `ndarray` convention — which also makes `Buffer` unhashable, same tradeoff
+  NumPy makes.
+- **Reductions**: `operators.sum`/`max`/`min`/`mean`/`argmax`/`argmin` —
+  threadgroup-parallel GPU reductions supporting `axis=`, `keepdims=`, and
+  optional `out=` buffers (returning a Python scalar when
+  `axis=None, keepdims=False, out=None`, or a `Buffer` otherwise).
 - **Custom kernels**: compile and dispatch arbitrary Metal Shading Language
   source directly (see [Custom kernels](#custom-kernels) below).
   `Pipeline.run` validates the buffer/texture/sampler counts against the
@@ -335,12 +339,13 @@ reshaping a flat contiguous array is always a view in NumPy, never a copy, so
 none of this allocates or duplicates GPU memory. `.reshape()` similarly
 shares the same `MTL::Buffer` rather than reallocating.
 
-Elementwise operators (`+`, `-`, `*`, comparisons, ...) check `.size`, not
-`.shape` — a Metal buffer has no shape of its own (it's just bytes), so two
-buffers with equal flat size but different declared `.shape` are still valid
-operands; the result takes the first operand's `.shape`. `.shape` is
-purely Python-side bookkeeping layered on top, not something Metal itself
-knows about.
+Elementwise operators (`+`, `-`, `*`, `/`, comparisons, `operators.add`–`div`,
+`clip`, `where`) support NumPy-style broadcasting across `Buffer.shape` (for
+example, `(4, 6) + (6,)`, `(4, 1) * (1, 6)`, or `(N, 1) + (N,)` -> `(N, N)`).
+When two buffers have equal `.size` with non-broadcastable shapes (such as
+`(4, 6)` and `(24,)`), binary ops fall back to flat elementwise execution
+taking the first operand's shape. Pass `out=` to `operators.*` functions to
+reuse an existing output `Buffer` in hot loops without reallocating the output.
 
 ## Zero-copy interop with other GPU libraries
 
@@ -550,11 +555,12 @@ while running:
     consume(out.contents)              # in-place read, no realloc
 ```
 
-The out-of-place convenience operators (`a + b`, `operators.sqrt(a)`,
-`astype`, etc.) don't follow this pattern — each call allocates a fresh
-output `Buffer` internally, which is fine for one-off use but wasteful in a
-tight loop. The in-place operators (`a += b`, `a *= 2.0`, ...) do reuse `a`'s
-own buffer with no extra allocation, if that fits your loop. See
+The out-of-place convenience operators (`a + b`, `Buffer.astype`, etc.) allocate
+a fresh output `Buffer` on each call — fine for one-off use, but wasteful in a
+tight loop. To avoid reallocating the output buffer in hot loops, pass `out=`
+to `operators.*` functions (`operators.sqrt(a, out=out)`,
+`operators.add(a, b, out=out)`, `operators.clip(...)`, etc.), or use the
+in-place operators (`a += b`, `a *= 2.0`, ...) when updating `a` in place. See
 `examples/reuse_buffers.py`.
 
 ## Maximum throughput with several buffers alive at once: `Device.heap()`
