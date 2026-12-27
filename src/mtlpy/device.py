@@ -707,14 +707,22 @@ class Device:
             and src_level is None and dst_level is None
         )
         if is_whole:
-            if src.mtl_ptr == dst.mtl_ptr:
-                raise ValueError(
-                    "Overlapping copy within the same texture has undefined behavior in Metal"
-                )
             if dst.shape != src.shape:
                 raise ValueError(
                     f"Destination shape {dst.shape} doesn't match source shape {src.shape}"
                 )
+            if src._root_mtl_ptr == dst._root_mtl_ptr:
+                n_copied = (
+                    src.mipmap_level_count
+                    if src.mipmap_level_count == dst.mipmap_level_count
+                    else 1
+                )
+                s_lo, s_hi = src._base_mip_level, src._base_mip_level + n_copied
+                d_lo, d_hi = dst._base_mip_level, dst._base_mip_level + n_copied
+                if s_lo < d_hi and d_lo < s_hi:
+                    raise ValueError(
+                        "Overlapping copy within the same texture has undefined behavior in Metal"
+                    )
             if src.mipmap_level_count == dst.mipmap_level_count:
                 self._dev.copy_texture(src._tex, dst._tex, wait)
                 return
@@ -738,7 +746,11 @@ class Device:
         d_lvl, d_orig, _ = _resolve_texture_region(
             dst, d_lvl_in, dst_origin, resolved_sp_size, "destination"
         )
-        if src.mtl_ptr == dst.mtl_ptr and s_lvl == d_lvl and _boxes_overlap(s_orig, d_orig, mtl_sz):
+        if (
+            src._root_mtl_ptr == dst._root_mtl_ptr
+            and (src._base_mip_level + s_lvl) == (dst._base_mip_level + d_lvl)
+            and _boxes_overlap(s_orig, d_orig, mtl_sz)
+        ):
             raise ValueError(
                 "Overlapping copy within the same texture and mip level has undefined behavior in Metal"
             )

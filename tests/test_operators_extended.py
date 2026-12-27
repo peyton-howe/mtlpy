@@ -285,10 +285,13 @@ def test_clip_broadcast_buffers_and_validation(device):
     with pytest.raises(TypeError):
         operators.clip(x, device.empty((3, 1), np.int32), 5.0)
 
-    # 0-d Buffer preservation in clip & where
+    # 0-d Buffer preservation in Device.buffer, Heap.buffer, clip & where
     x0 = device.buffer(np.array(3.0, dtype=np.float32))
     lo0 = device.buffer(np.array(1.0, dtype=np.float32))
     assert x0.shape == ()
+    heap = device.heap(4096)
+    h0 = heap.buffer(np.array(3.0, dtype=np.float32))
+    assert h0.shape == ()
     out0 = device.empty((), np.float32)
     c0 = operators.clip(x0, lo0, 2.0, out=out0)
     assert c0 is out0 and c0.shape == ()
@@ -452,6 +455,13 @@ def test_reductions_dtypes_bool_half_int_and_private(device):
     np.testing.assert_allclose(out_h.numpy(), [[10.0]], atol=1e-2)
     h_small = device.buffer(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float16))
     assert operators.sum(h_small) == pytest.approx(10.0)
+    # float16 sum accumulates in float32 (no saturation at 2048 on serial > 16384 outputs)
+    h_big_serial = device.buffer(np.ones((4096, 16385), dtype=np.float16))
+    s_big = operators.sum(h_big_serial, axis=0)
+    assert s_big.dtype == np.float16 and s_big.shape == (16385,)
+    np.testing.assert_allclose(s_big.numpy(), 4096.0)
+    h_drift = device.buffer(np.full(600_000, 0.01, dtype=np.float16))
+    assert operators.sum(h_drift) == pytest.approx(float(np.full(600_000, 0.01, dtype=np.float16).sum()), rel=1e-2)
 
     # Integer mean accumulates in 64-bit integer without float32 precision loss
     big_i32 = device.buffer(np.array([16777217], dtype=np.int32))

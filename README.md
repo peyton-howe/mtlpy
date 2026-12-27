@@ -527,7 +527,7 @@ throughput" below):
 | `Buffer` -> `Buffer` | `device.copy_buffer(src, dst, src_offset=, dst_offset=, size_bytes=)` | GPU blit | Hardware copy between any storage modes and byte ranges |
 | `Buffer` -> Texture | `tex.upload_from_buffer(buf, offset=, level=, origin=, size=)` / `device.blit_upload_texture(buf, tex, ...)` | GPU blit | Supports full mip levels or partial NumPy-order `(y, x)` / `(z, y, x)` sub-regions |
 | Texture -> `Buffer` | `tex.download_to_buffer(buf, offset=, level=, origin=, size=)` / `device.blit_download_texture(tex, buf, ...)` | GPU blit | Works on any pixel format (`Unorm`/`Snorm`/sRGB included), storage mode, or `readable=False`, including partial sub-regions and mip levels |
-| Texture -> `Buffer` | `tex.to_buffer()` | GPU compute kernel | Requires `readable=True` (the copy kernel does `texture.read()`); otherwise `download_to_buffer()` above is faster (no pipeline dispatch) |
+| Texture -> `Buffer` | `tex.to_buffer()` | GPU compute / blit | Requires `readable=True`; uses a compute kernel for standard formats and a byte-exact blit for sRGB/BGRA/Snorm formats. Use `download_to_buffer()` above to write into a buffer you already own |
 | Texture -> Texture | `src.copy_to(dst, src_origin=, dst_origin=, size=, src_level=, dst_level=)` / `device.copy_texture(...)` | GPU blit | Full-texture or partial region/mip-level copy across any pixel format and `Shared`/`Private` combination |
 | Mipmap generation | `tex.generate_mipmaps()` / `device.generate_mipmaps(tex)` | GPU blit | Generates mip levels `1..N-1` from level `0` on the GPU for filterable formats |
 | Managed sync & write | `buf.write(data, offset=)` / `buf.synchronize()` / `device.synchronize_resource(buf)` / `buf.did_modify_range(...)` | GPU blit / CPU mirror | CPU writes across all storage modes (auto-flushing `MANAGED` via `didModifyRange`) and explicit GPU→CPU synchronization |
@@ -1018,10 +1018,17 @@ active.
 pytest tests/
 ```
 
-- `test_basic.py` / `test_operators.py` — correctness for every operator
-  (arithmetic, scalar broadcasting, comparisons, in-place, reductions),
+- `test_basic.py` / `test_operators.py` / `test_operators_extended.py` —
+  correctness for every operator (arithmetic, N-D broadcasting, comparisons,
+  in-place, `out=`, `clip`, `where`, axis-aware reductions, `argmax`/`argmin`),
   dtype, and `astype` conversion, plus error handling for mismatched buffer
   sizes/dtypes/devices and wrong kernel argument counts.
+- `test_constants_and_tgmem.py` — compile-time `MTLFunctionConstantValues`
+  specialization, dynamic `threadgroup_memory` allocation/reflection, and
+  `MTL_DEBUG_LAYER=1` validation.
+- `test_blits_and_formats.py` — all 41 pixel formats, `fill_buffer`, partial
+  region & mip-level texture blits, `generate_mipmaps`, `Texture.view()`,
+  `MANAGED` synchronization & `Buffer.write()`, and `MTL_DEBUG_LAYER=1` checks.
 - `test_async.py` / `test_async_errors.py` — `wait=False` dispatch ordering,
   async `GPUError` reporting across all submission paths, `Device.synchronize()`
   / `Queue.synchronize()`, `SharedEvent.wait()` error surfacing, and cleanup

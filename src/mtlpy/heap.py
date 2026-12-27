@@ -111,8 +111,9 @@ class Heap:
         storage= param: the result's storage is always this Heap's storage
         (see the class docstring)."""
         if isinstance(data, np.ndarray):
+            orig_shape = data.shape  # preserve 0-d shape () (ascontiguousarray promotes () -> (1,))
             arr = np.ascontiguousarray(data)
-            buf = self.empty(arr.shape, arr.dtype)
+            buf = self.empty(orig_shape, arr.dtype)
             if self.storage == StorageMode.SHARED:
                 buf.contents[:] = arr.reshape(-1)  # buf.contents is always flat
                 return buf

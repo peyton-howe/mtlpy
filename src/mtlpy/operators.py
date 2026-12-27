@@ -294,6 +294,8 @@ def _reduce_dtypes(op: str, in_dtype: np.dtype) -> tuple[np.dtype, np.dtype]:
     if op == "sum":
         if in_dtype == np.bool_:
             return np.dtype(np.int64), np.dtype(np.int64)
+        if in_dtype == np.float16:
+            return np.dtype(np.float32), np.dtype(np.float16)
         return in_dtype, in_dtype
     if op == "mean":
         if in_dtype == np.float16:
@@ -482,9 +484,10 @@ def sum(buf: Buffer, axis: int | tuple[int, ...] | None = None,
         keepdims: bool = False, *, out: Buffer | None = None):
     """Sum of elements, over the full Buffer (returning a Python scalar when
     `axis=None, keepdims=False, out=None`) or along `axis` (returning a Buffer).
-    Accumulates in `buf.dtype` (so narrow integer types such as int16 can
-    overflow, matching Metal native arithmetic), except `bool` which accumulates
-    into `int64`."""
+    Accumulates in `buf.dtype` for integers (so narrow integer types such as
+    int16 can overflow, matching Metal native arithmetic), `int64` for `bool`,
+    and `float32` for `float16` (preventing half-precision saturation at 2048
+    before casting back to `float16`)."""
     return _reduce_op(buf, "sum", axis=axis, keepdims=keepdims, out=out)
 
 

@@ -52,11 +52,13 @@ class Buffer:
     def write(self, data: np.ndarray, *, offset: int = 0) -> None:
         """Writes `data` into this Buffer starting at byte `offset`, handling
         all storage modes cleanly:
-        - SHARED: copies directly into unified memory.
+        - SHARED: copies directly into unified memory (CPU-side write, like
+          `buf.contents[:] = ...`; prior async GPU errors are reported on the
+          next GPU submission or `Device.synchronize()`).
         - MANAGED: copies into the CPU mirror and calls did_modify_range() so
-          the GPU sees the updated bytes.
+          the GPU sees the updated bytes (CPU-side write).
         - PRIVATE: stages into a temporary Shared buffer and GPU-blits at
-          `offset`."""
+          `offset` (surfaces any prior async GPUError)."""
         off = utils.as_int(offset, "offset")
         if off < 0:
             raise ValueError(f"offset must be >= 0, got {off}")

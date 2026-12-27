@@ -16,7 +16,8 @@ class Texture:
     def __init__(self, _tex, dims: int, pixel_format: str,
                  width: int, height: int, depth: int, device,
                  readable: bool = True, writable: bool = True,
-                 mipmap_level_count: int = 1, pixel_format_view: bool = False):
+                 mipmap_level_count: int = 1, pixel_format_view: bool = False,
+                 *, _root_mtl_ptr: int | None = None, _base_mip_level: int = 0):
         self._tex         = _tex          # _mtlpy.Texture
         self.dims         = dims
         self.pixel_format = pixel_format
@@ -40,6 +41,10 @@ class Texture:
         self.mipmap_level_count = mipmap_level_count
         self.pixel_format_view  = pixel_format_view
         self._device            = device
+        # Root texture identity and base mip offset so overlap checks in
+        # Device.copy_texture() catch aliasing through Texture.view() chains.
+        self._root_mtl_ptr      = _tex.mtl_ptr if _root_mtl_ptr is None else _root_mtl_ptr
+        self._base_mip_level    = _base_mip_level
 
     @property
     def mtl_ptr(self) -> int:
@@ -188,6 +193,8 @@ class Texture:
             raw, self.dims, target_fmt, mip_w, mip_h, mip_d, self._device,
             readable=self.readable, writable=self.writable,
             mipmap_level_count=count, pixel_format_view=self.pixel_format_view,
+            _root_mtl_ptr=self._root_mtl_ptr,
+            _base_mip_level=self._base_mip_level + start,
         )
 
     def generate_mipmaps(self, *, wait: bool = True) -> None:
