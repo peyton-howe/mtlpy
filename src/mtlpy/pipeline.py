@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+import operator
 import weakref
 
 from .sync import Event, Fence
@@ -17,6 +19,65 @@ def _pad_dims(spec) -> list[int]:
     if isinstance(spec, int):
         spec = [spec]
     return list(spec) + [1] * (3 - len(spec))
+
+
+def _as_int_nonbool(value, role: str) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{role} must be an int, not bool")
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise TypeError(f"{role} must be an int, got {type(value).__name__}") from None
+
+
+def _normalize_threadgroup_memory(spec) -> list[tuple[int, int]]:
+    """Normalizes Pipeline.run(..., threadgroup_memory=...) into a list of
+    (index, length_bytes) pairs. Accepts:
+      - None: no dynamic threadgroup memory
+      - int (or integer-like via __index__): single binding at [[threadgroup(0)]]
+      - list/tuple of ints: positional bindings at indices 0, 1, ...
+      - dict/Mapping of {index: length_bytes}: explicit binding slots."""
+    if spec is None:
+        return []
+    if isinstance(spec, bool):
+        raise TypeError("threadgroup_memory must be an int, sequence of ints, or {index: bytes} mapping, not bool")
+    if isinstance(spec, Mapping):
+        pairs = []
+        for idx, length in spec.items():
+            pairs.append((
+                _as_int_nonbool(idx, "threadgroup_memory index"),
+                _as_int_nonbool(length, "threadgroup_memory length"),
+            ))
+        pairs.sort(key=lambda p: p[0])
+    elif isinstance(spec, (list, tuple)):
+        pairs = [
+            (idx, _as_int_nonbool(length, f"threadgroup_memory length at index {idx}"))
+            for idx, length in enumerate(spec)
+        ]
+    else:
+        try:
+            pairs = [(0, operator.index(spec))]
+        except TypeError:
+            raise TypeError(
+                "threadgroup_memory must be None, an int, a sequence of ints, or a "
+                f"{{index: bytes}} mapping, got {type(spec).__name__}"
+            ) from None
+
+    for idx, length in pairs:
+        if idx < 0 or idx >= 31:
+            raise ValueError(f"threadgroup_memory index must be in [0, 30], got {idx}")
+        if length <= 0 or length % 16 != 0:
+            raise ValueError(
+                f"threadgroup_memory length at index {idx} must be a positive multiple of "
+                f"16 bytes, got {length} (Metal requires 16-byte alignment; round up with "
+                "((n + 15) // 16) * 16)"
+            )
+        if length > 0xFFFFFFFFFFFFFFFF:
+            raise ValueError(
+                f"threadgroup_memory length at index {idx} ({length} bytes) exceeds "
+                "device max_threadgroup_memory_length"
+            )
+    return pairs
 
 
 class Pipeline:
@@ -48,7 +109,9 @@ class Pipeline:
             textures: list | None = None, samplers: list | None = None,
             cb: "CommandBuffer | None" = None, threadgroup=None,
             wait_fences: list[Fence] | None = None,
-            signal_fences: list[Fence] | None = None) -> tuple[float, float]:
+            signal_fences: list[Fence] | None = None,
+            threadgroup_memory: int | list[int] | tuple[int, ...] | Mapping[int, int] | None = None
+            ) -> tuple[float, float]:
         """Returns (gpu_start, gpu_end) in seconds -- pure device-side
         execution time for this dispatch (MTLCommandBuffer's GPUStartTime/
         GPUEndTime), excluding CPU-side encoding/dispatch overhead. Only
@@ -86,6 +149,18 @@ class Pipeline:
         Device.event()/.shared_event() for ordering across Queues). Applies
         whether or not cb is given.
 
+        threadgroup_memory (default None) sets dynamic threadgroup (shared)
+        memory lengths for [[threadgroup(n)]] kernel arguments: pass an int
+        for slot 0, a list/tuple of ints for slots 0..k-1, or a {index: bytes}
+        dict for sparse slots. Each length must be a positive multiple of 16
+        bytes, and static_threadgroup_memory_length + sum(lengths) must not
+        exceed device.max_threadgroup_memory_length. Reflection enforces
+        minimum sizes for fixed-size threadgroup references/structs, while
+        sizing raw pointer arguments (e.g. `threadgroup float*`) is the
+        caller's responsibility. Applies whether or not cb is given (resetting
+        slots after each batched dispatch so later dispatches in the same
+        CommandBuffer don't inherit stale lengths).
+
         Error reporting: if an earlier wait=False dispatch, blit, or present on
         this Device's default queue failed on the GPU, a self-contained run()
         (cb=None) raises GPUError before submitting new work (and clears the
@@ -99,15 +174,21 @@ class Pipeline:
                 "CommandBuffer.commit(wait) once, after every dispatch you want "
                 "batched together has been encoded, not per-dispatch"
             )
-        for fence in (*(wait_fences or ()), *(signal_fences or ())):
-            if fence._device is not self._device:
-                raise ValueError(
-                    "Fence belongs to a different Device instance -- Metal does not "
-                    "allow sharing resources across MTLDevice objects"
-                )
-        wait = True if wait is _WAIT_UNSET else wait
-        grid = _pad_dims(grid)
-        tg = _pad_dims(threadgroup) if threadgroup is not None else None
+        try:
+            for fence in (*(wait_fences or ()), *(signal_fences or ())):
+                if fence._device is not self._device:
+                    raise ValueError(
+                        "Fence belongs to a different Device instance -- Metal does not "
+                        "allow sharing resources across MTLDevice objects"
+                    )
+            wait = True if wait is _WAIT_UNSET else wait
+            grid = _pad_dims(grid)
+            tg = _pad_dims(threadgroup) if threadgroup is not None else None
+            tg_mem = _normalize_threadgroup_memory(threadgroup_memory)
+        except Exception:
+            if cb is not None:
+                cb._cb._mark_failed()
+            raise
         return self._pipeline.run(
             [b._buf for b in buffers],
             [t._tex for t in (textures or [])],
@@ -118,6 +199,7 @@ class Pipeline:
             tg,
             [f._fence for f in (wait_fences or [])],
             [f._fence for f in (signal_fences or [])],
+            tg_mem,
         )
 
     @property
@@ -127,6 +209,13 @@ class Pipeline:
     @property
     def max_threads_per_threadgroup(self) -> int:
         return self._pipeline.max_threads_per_threadgroup()
+
+    @property
+    def static_threadgroup_memory_length(self) -> int:
+        """Static threadgroup (shared) memory in bytes declared inside this
+        kernel's body. Combined with any dynamic threadgroup_memory passed to
+        run(), total usage must not exceed device.max_threadgroup_memory_length."""
+        return self._pipeline.static_threadgroup_memory_length()
 
 
 class CommandBuffer:

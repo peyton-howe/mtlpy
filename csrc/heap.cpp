@@ -62,9 +62,13 @@ Buffer* Heap::new_buffer(size_t size_bytes) {
 
 Texture* Heap::new_texture(uint32_t dims, uint32_t pixel_format,
                             uint32_t width, uint32_t height, uint32_t depth,
-                            uint32_t usage) {
+                            uint32_t usage, uint32_t mipmap_levels) {
     PoolGuard guard;
     MTL::TextureType type = texture_type_for(dims);
+    if (mipmap_levels == 0)
+        throw std::invalid_argument("mipmap_levels must be >= 1");
+    if (dims == 1 && mipmap_levels > 1)
+        throw std::invalid_argument("1D textures cannot have mipmap_levels > 1");
 
     auto* desc = MTL::TextureDescriptor::alloc()->init();
     desc->setTextureType(type);
@@ -72,6 +76,7 @@ Texture* Heap::new_texture(uint32_t dims, uint32_t pixel_format,
     desc->setWidth(width);
     desc->setHeight(dims >= 2 ? height : 1);
     desc->setDepth(dims >= 3 ? depth : 1);
+    desc->setMipmapLevelCount(mipmap_levels);
     desc->setStorageMode(static_cast<MTL::StorageMode>(storage_mode_));
     desc->setUsage(usage);
 

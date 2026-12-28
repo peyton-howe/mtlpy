@@ -68,6 +68,33 @@ void run_blit(MTL::CommandQueue* queue,
     throw_if_command_buffer_error(cmd, error_context);
 }
 
+void validate_texture_region(const Texture* tex, uint32_t level,
+                             const std::array<uint32_t, 3>& origin,
+                             const std::array<uint32_t, 3>& size,
+                             const char* role) {
+    const uint32_t levels = tex->mipmap_level_count();
+    if (level >= levels) {
+        throw std::invalid_argument(
+            std::string(role) + " level " + std::to_string(level) +
+            " out of range for texture with " + std::to_string(levels) + " level(s)");
+    }
+    const uint32_t mip_w = std::max(1u, tex->width()  >> level);
+    const uint32_t mip_h = tex->dims() >= 2 ? std::max(1u, tex->height() >> level) : 1u;
+    const uint32_t mip_d = tex->dims() >= 3 ? std::max(1u, tex->depth()  >> level) : 1u;
+    if (size[0] == 0 || size[1] == 0 || size[2] == 0) {
+        throw std::invalid_argument(
+            std::string(role) + " region size dimensions must all be >= 1");
+    }
+    if (origin[0] > mip_w || size[0] > mip_w - origin[0] ||
+        origin[1] > mip_h || size[1] > mip_h - origin[1] ||
+        origin[2] > mip_d || size[2] > mip_d - origin[2]) {
+        throw std::invalid_argument(
+            std::string(role) + " region origin+size exceeds mip level " +
+            std::to_string(level) + " dimensions (" +
+            std::to_string(mip_w) + "x" + std::to_string(mip_h) + "x" + std::to_string(mip_d) + ")");
+    }
+}
+
 } // namespace
 
 Device::Device(int index, const std::optional<std::string>& cache_path) {
@@ -127,44 +154,92 @@ Heap* Device::create_heap(size_t size_bytes, uint32_t storage_mode) {
 }
 
 Pipeline* Device::compile(const std::string& source, const std::string& function_name,
-                           BinaryArchive* archive) {
+                           BinaryArchive* archive,
+                           const std::vector<FunctionConstantSpec>& constants) {
     auto cached = cache_->get_or_create(device_, source, function_name,
-                                         archive ? archive->mtl() : nullptr);
+                                         archive ? archive->mtl() : nullptr,
+                                         constants);
     return new Pipeline(cached.state, queue_, queues_->default_queue(), function_name,
                          cached.required_buffer_count,
-                         cached.required_texture_count, cached.required_sampler_count);
+                         cached.required_texture_count, cached.required_sampler_count,
+                         cached.required_threadgroup_memory_mask,
+                         cached.required_threadgroup_memory_min_bytes,
+                         (size_t)device_->maxThreadgroupMemoryLength());
 }
 
 Texture* Device::create_texture(uint32_t dims, uint32_t pixel_format,
                                  uint32_t width, uint32_t height, uint32_t depth,
-                                 uint32_t usage, bool private_storage) {
-    return new Texture(device_, dims, pixel_format, width, height, depth, usage, private_storage);
+                                 uint32_t usage, bool private_storage,
+                                 uint32_t mipmap_levels) {
+    return new Texture(device_, dims, pixel_format, width, height, depth,
+                       usage, private_storage, mipmap_levels);
 }
 
 void Device::blit_upload_texture(Buffer* buf, size_t offset, Texture* tex,
                                   size_t bytes_per_row, size_t bytes_per_image, bool wait) {
-    MTL::Size size = MTL::Size::Make(
+    std::array<uint32_t, 3> size{
         tex->width(),
-        tex->dims() >= 2 ? tex->height() : 1,
-        tex->dims() >= 3 ? tex->depth()  : 1
-    );
+        tex->dims() >= 2 ? tex->height() : 1u,
+        tex->dims() >= 3 ? tex->depth()  : 1u,
+    };
+    blit_upload_texture_region(buf, offset, tex, 0, {0, 0, 0}, size,
+                               bytes_per_row, bytes_per_image, wait);
+}
+
+void Device::blit_upload_texture_region(Buffer* buf, size_t offset, Texture* tex,
+                                        uint32_t level, std::array<uint32_t, 3> origin,
+                                        std::array<uint32_t, 3> size,
+                                        size_t bytes_per_row, size_t bytes_per_image, bool wait) {
+    validate_texture_region(tex, level, origin, size, "blit_upload_texture");
+    if (offset > buf->size_bytes())
+        throw std::invalid_argument("blit_upload_texture: offset exceeds source buffer size");
+    if (tex->dims() >= 2 && bytes_per_row > 0 && size[0] > 0) {
+        const size_t bpp = bytes_per_row / size[0];
+        if (bpp > 0 && (offset % bpp) != 0)
+            throw std::invalid_argument(
+                "blit_upload_texture: offset must be a multiple of texture bytes-per-texel (" +
+                std::to_string(bpp) + " bytes)");
+    }
+    MTL::Origin mtl_origin = MTL::Origin::Make(origin[0], origin[1], origin[2]);
+    MTL::Size   mtl_size   = MTL::Size::Make(size[0], size[1], size[2]);
     run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
-        blit->copyFromBuffer(buf->mtl(), offset, bytes_per_row, bytes_per_image, size,
-                              tex->mtl(), /*destinationSlice=*/0, /*destinationLevel=*/0,
-                              MTL::Origin(0, 0, 0));
+        blit->copyFromBuffer(buf->mtl(), offset, bytes_per_row, bytes_per_image, mtl_size,
+                              tex->mtl(), /*destinationSlice=*/0, /*destinationLevel=*/level,
+                              mtl_origin);
     }, "GPU blit upload");
 }
 
 void Device::blit_download_texture(Texture* tex, Buffer* buf, size_t offset,
                                     size_t bytes_per_row, size_t bytes_per_image, bool wait) {
-    MTL::Size size = MTL::Size::Make(
+    std::array<uint32_t, 3> size{
         tex->width(),
-        tex->dims() >= 2 ? tex->height() : 1,
-        tex->dims() >= 3 ? tex->depth()  : 1
-    );
+        tex->dims() >= 2 ? tex->height() : 1u,
+        tex->dims() >= 3 ? tex->depth()  : 1u,
+    };
+    blit_download_texture_region(tex, 0, {0, 0, 0}, size, buf, offset,
+                                 bytes_per_row, bytes_per_image, wait);
+}
+
+void Device::blit_download_texture_region(Texture* tex, uint32_t level,
+                                          std::array<uint32_t, 3> origin,
+                                          std::array<uint32_t, 3> size,
+                                          Buffer* buf, size_t offset,
+                                          size_t bytes_per_row, size_t bytes_per_image, bool wait) {
+    validate_texture_region(tex, level, origin, size, "blit_download_texture");
+    if (offset > buf->size_bytes())
+        throw std::invalid_argument("blit_download_texture: offset exceeds destination buffer size");
+    if (tex->dims() >= 2 && bytes_per_row > 0 && size[0] > 0) {
+        const size_t bpp = bytes_per_row / size[0];
+        if (bpp > 0 && (offset % bpp) != 0)
+            throw std::invalid_argument(
+                "blit_download_texture: offset must be a multiple of texture bytes-per-texel (" +
+                std::to_string(bpp) + " bytes)");
+    }
+    MTL::Origin mtl_origin = MTL::Origin::Make(origin[0], origin[1], origin[2]);
+    MTL::Size   mtl_size   = MTL::Size::Make(size[0], size[1], size[2]);
     run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
-        blit->copyFromTexture(tex->mtl(), /*sourceSlice=*/0, /*sourceLevel=*/0,
-                               MTL::Origin(0, 0, 0), size,
+        blit->copyFromTexture(tex->mtl(), /*sourceSlice=*/0, /*sourceLevel=*/level,
+                               mtl_origin, mtl_size,
                                buf->mtl(), offset, bytes_per_row, bytes_per_image);
     }, "GPU blit download");
 }
@@ -181,22 +256,86 @@ void Device::copy_texture(Texture* src, Texture* dst, bool wait) {
     }, "GPU texture-to-texture copy");
 }
 
+void Device::copy_texture_region(Texture* src, uint32_t src_level,
+                                 std::array<uint32_t, 3> src_origin,
+                                 std::array<uint32_t, 3> size,
+                                 Texture* dst, uint32_t dst_level,
+                                 std::array<uint32_t, 3> dst_origin,
+                                 bool wait) {
+    validate_texture_region(src, src_level, src_origin, size, "copy_texture source");
+    validate_texture_region(dst, dst_level, dst_origin, size, "copy_texture destination");
+    MTL::Origin s_orig = MTL::Origin::Make(src_origin[0], src_origin[1], src_origin[2]);
+    MTL::Origin d_orig = MTL::Origin::Make(dst_origin[0], dst_origin[1], dst_origin[2]);
+    MTL::Size   mtl_sz = MTL::Size::Make(size[0], size[1], size[2]);
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
+        blit->copyFromTexture(src->mtl(), /*sourceSlice=*/0, /*sourceLevel=*/src_level,
+                              s_orig, mtl_sz,
+                              dst->mtl(), /*destinationSlice=*/0, /*destinationLevel=*/dst_level,
+                              d_orig);
+    }, "GPU texture region copy");
+}
+
 void Device::copy_buffer(Buffer* src, size_t src_offset, Buffer* dst, size_t dst_offset,
                           size_t size_bytes, bool wait) {
-    // Metal's own validation for an out-of-range blit surfaces as an
-    // uncatchable Objective-C exception (process abort), not a Python
-    // exception -- check here first so a bad offset/size raises a normal,
-    // catchable std::runtime_error instead (same reasoning as
-    // Texture.upload_from_buffer()'s equivalent Python-side check).
-    if (src_offset + size_bytes > src->size_bytes())
+    // Overflow-safe bounds check so bad offsets/sizes raise a catchable error
+    // rather than aborting inside Metal's validation layer.
+    if (src_offset > src->size_bytes() || size_bytes > src->size_bytes() - src_offset)
         throw std::runtime_error(
             "copy_buffer: src_offset + size_bytes exceeds source buffer's size_bytes");
-    if (dst_offset + size_bytes > dst->size_bytes())
+    if (dst_offset > dst->size_bytes() || size_bytes > dst->size_bytes() - dst_offset)
         throw std::runtime_error(
             "copy_buffer: dst_offset + size_bytes exceeds destination buffer's size_bytes");
+    if (size_bytes == 0) {
+        queues_->default_queue()->throw_if_error();
+        return;
+    }
+    if (!device_->supportsFamily(MTL::GPUFamilyApple1) &&
+        ((src_offset % 4) != 0 || (dst_offset % 4) != 0 || (size_bytes % 4) != 0)) {
+        throw std::invalid_argument(
+            "copy_buffer: src_offset, dst_offset, and size_bytes must be multiples of 4 bytes "
+            "on non-Apple GPUs");
+    }
     run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
         blit->copyFromBuffer(src->mtl(), src_offset, dst->mtl(), dst_offset, size_bytes);
     }, "GPU buffer-to-buffer copy");
+}
+
+void Device::fill_buffer(Buffer* buf, uint8_t value, size_t offset, size_t size_bytes, bool wait) {
+    if (offset > buf->size_bytes() || size_bytes > buf->size_bytes() - offset)
+        throw std::invalid_argument(
+            "fill_buffer: offset + size_bytes exceeds buffer's size_bytes");
+    if (size_bytes == 0) {
+        queues_->default_queue()->throw_if_error();
+        return;
+    }
+    if (!device_->supportsFamily(MTL::GPUFamilyApple1) &&
+        ((offset % 4) != 0 || (size_bytes % 4) != 0)) {
+        throw std::invalid_argument(
+            "fill_buffer: offset and size_bytes must be multiples of 4 bytes on non-Apple GPUs");
+    }
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
+        blit->fillBuffer(buf->mtl(), NS::Range::Make(offset, size_bytes), value);
+    }, "GPU buffer fill");
+}
+
+void Device::generate_mipmaps(Texture* tex, bool wait) {
+    if (tex->mipmap_level_count() <= 1)
+        throw std::invalid_argument(
+            "generate_mipmaps requires a texture with mipmap_level_count > 1 "
+            "(create with mipmapped=True or mipmap_levels > 1)");
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
+        blit->generateMipmaps(tex->mtl());
+    }, "GPU generate mipmaps");
+}
+
+void Device::synchronize_buffer(Buffer* buf, bool wait) {
+    if (buf->storage_mode() != MTL::StorageModeManaged) {
+        queues_->default_queue()->throw_if_error();
+        return;
+    }
+    run_blit(queue_, queues_->default_queue(), wait, [&](MTL::BlitCommandEncoder* blit) {
+        blit->synchronizeResource(buf->mtl());
+    }, "GPU synchronize managed resource");
 }
 
 Sampler* Device::create_sampler(bool linear, bool repeat) {
@@ -248,6 +387,10 @@ const std::string& Device::pipeline_cache_path() const {
 
 uint32_t Device::max_threads_per_threadgroup() const {
     return (uint32_t)device_->maxThreadsPerThreadgroup().width;
+}
+
+size_t Device::max_threadgroup_memory_length() const {
+    return (size_t)device_->maxThreadgroupMemoryLength();
 }
 
 void Device::flush_cache(const std::optional<std::string>& path) {

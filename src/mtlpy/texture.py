@@ -15,7 +15,9 @@ class Texture:
 
     def __init__(self, _tex, dims: int, pixel_format: str,
                  width: int, height: int, depth: int, device,
-                 readable: bool = True, writable: bool = True):
+                 readable: bool = True, writable: bool = True,
+                 mipmap_level_count: int = 1, pixel_format_view: bool = False,
+                 *, _root_mtl_ptr: int | None = None, _base_mip_level: int = 0):
         self._tex         = _tex          # _mtlpy.Texture
         self.dims         = dims
         self.pixel_format = pixel_format
@@ -34,9 +36,15 @@ class Texture:
         # texture created with readable=False lacks MTLTextureUsageShaderRead
         # and Metal rejects the dispatch (previously an opaque GPU-side
         # validation failure instead of a clear Python exception).
-        self.readable          = readable
-        self.writable          = writable
-        self._device          = device
+        self.readable           = readable
+        self.writable           = writable
+        self.mipmap_level_count = mipmap_level_count
+        self.pixel_format_view  = pixel_format_view
+        self._device            = device
+        # Root texture identity and base mip offset so overlap checks in
+        # Device.copy_texture() catch aliasing through Texture.view() chains.
+        self._root_mtl_ptr      = _tex.mtl_ptr if _root_mtl_ptr is None else _root_mtl_ptr
+        self._base_mip_level    = _base_mip_level
 
     @property
     def mtl_ptr(self) -> int:
@@ -63,26 +71,48 @@ class Texture:
     def shape(self) -> tuple[int, ...]:
         """Spatial dims (numpy image convention: (H, W) row-major, depth
         first for 3D) plus a trailing channel dim if channels > 1."""
-        spatial = {
-            1: (self.width,),
-            2: (self.height, self.width),
-            3: (self.depth, self.height, self.width),
-        }[self.dims]
+        return self.mip_shape(0)
+
+    def _mip_spatial_shape(self, level: int = 0) -> tuple[int, ...]:
+        lvl = utils.as_int(level, "level")
+        if lvl < 0 or lvl >= self.mipmap_level_count:
+            raise ValueError(
+                f"Mipmap level {lvl} out of range for texture with "
+                f"{self.mipmap_level_count} level(s)"
+            )
+        w = utils.mip_extent(self.width, lvl)
+        if self.dims == 1:
+            return (w,)
+        h = utils.mip_extent(self.height, lvl)
+        if self.dims == 2:
+            return (h, w)
+        d = utils.mip_extent(self.depth, lvl)
+        return (d, h, w)
+
+    def mip_shape(self, level: int) -> tuple[int, ...]:
+        """Shape of mipmap level `level` (spatial dims plus trailing channel
+        dim if channels > 1)."""
+        spatial = self._mip_spatial_shape(level)
         return spatial + (self.channels,) if self.channels > 1 else spatial
 
-    def _bytes_per_row_and_image(self) -> tuple[int, int]:
-        # Metal's replaceRegion/getBytes require both to be 0 for a 1D
+    def _bytes_per_row_and_image(self, mtl_size: tuple[int, int, int] | None = None) -> tuple[int, int]:
+        # Metal's replaceRegion/getBytes/blit require both to be 0 for a 1D
         # texture (there's no row/slice stride concept for it); bytes_per_image
         # is otherwise only meaningful for a 3D texture.
         if self.dims == 1:
             return 0, 0
-        bytes_per_row   = self.width * self.channels * self.dtype.itemsize
-        bytes_per_image = self.height * bytes_per_row if self.dims == 3 else 0
+        w = self.width if mtl_size is None else mtl_size[0]
+        h = self.height if mtl_size is None else mtl_size[1]
+        bytes_per_row   = w * self.channels * self.dtype.itemsize
+        bytes_per_image = h * bytes_per_row if self.dims == 3 else 0
         return bytes_per_row, bytes_per_image
 
-    def _check_data_shape(self, data: np.ndarray) -> None:
-        if data.shape != self.shape:
-            raise ValueError(f"Data shape {data.shape} does not match texture shape {self.shape}")
+    def _check_data_shape(self, data: np.ndarray, level: int = 0) -> None:
+        expected = self.mip_shape(level)
+        if data.shape != expected:
+            raise ValueError(
+                f"Data shape {data.shape} does not match texture mip level {level} shape {expected}"
+            )
 
     def _check_same_device(self, other: "Buffer | Texture", kind: str) -> None:
         # Metal forbids referencing resources from different MTLDevices in
@@ -98,67 +128,107 @@ class Texture:
                 f"the same command buffer"
             )
 
-    def upload(self, data: np.ndarray) -> None:
-        """Writes data into an internal Shared staging Buffer (sub-allocated
-        from Device._staging_buffer()'s lazily-grown Heap -- see its
-        docstring), then blits it into this texture via
-        upload_from_buffer() -- instead of MTL::Texture::replaceRegion,
-        which this project used before measuring that a Heap-staged blit
-        beats it: a *fresh* standalone Buffer allocation pays a real
-        first-write cost that scales with size (uncommitted physical
-        pages faulting in), but this Device's staging Heap is committed
-        once up front, so a fresh sub-allocation from it skips almost all
-        of that cost -- measured ~1.9-3.4x faster than replaceRegion at
-        1080p/4K (loses only at very small textures, ~480p and below,
-        where replaceRegion's simplicity wins). Also means this now works
-        on a private=True texture (replaceRegion can't touch Private
-        storage at all; a blit doesn't care).
+    def view(self, pixel_format: str | None = None, *,
+             levels: int | tuple[int, int] | range | None = None) -> "Texture":
+        """Returns a zero-copy Texture view aliasing this texture's underlying
+        storage, optionally reinterpreting its pixel_format and/or slicing a
+        sub-range of mipmap levels (MTLTexture::newTextureView).
 
-        The staging Buffer is only ever alive for the duration of one call
-        (freed the instant this returns, since nothing else references it
-        -- wait=True internally, so the blit has genuinely finished by
-        then), so this Device's staging Heap only ever needs to hold one
-        upload's worth of space, regardless of how many times you call
-        this. For a hot loop, reusing your own Buffer via
-        upload_from_buffer() directly is just as fast and skips the
-        internal staging-buffer indirection; see its docstring, and
-        Heap's class docstring, for when you'd want to manage this
-        yourself instead (holding several independent results alive at
-        once, which this method structurally can't help with)."""
-        self._check_data_shape(data)
+        Changing pixel_format requires a target format with the same
+        bytes-per-texel (e.g. 'r32Float' <-> 'r32Uint'). Conversions other than
+        linear <-> sRGB pairs (e.g. 'rgba8Unorm' <-> 'rgba8Unorm_srgb') also
+        require this texture to have been created with pixel_format_view=True
+        (MTLTextureUsagePixelFormatView); per Apple's Metal docs, linear <->
+        sRGB views work without setting that flag so texture compression stays
+        enabled.
+
+        levels selects which mipmap levels the view exposes:
+        - None (default): all levels of self
+        - int k: single mip level k (view has mipmap_level_count == 1)
+        - (start, count): `count` levels starting at `start`
+        - range(start, stop): contiguous range with step == 1"""
+        target_fmt = self.pixel_format if pixel_format is None else pixel_format
+        new_info = utils.pixel_format_info(target_fmt)
+        if target_fmt != self.pixel_format:
+            if not self.pixel_format_view and not utils.is_srgb_linear_pair(self.pixel_format, target_fmt):
+                raise ValueError(
+                    f"Cannot reinterpret pixel format from {self.pixel_format!r} to "
+                    f"{target_fmt!r} without pixel_format_view=True (pass "
+                    f"pixel_format_view=True to empty_texture()/texture())"
+                )
+            old_bpp = self.channels * self.dtype.itemsize
+            new_bpp = new_info.channels * new_info.dtype.itemsize
+            if new_bpp != old_bpp:
+                raise ValueError(
+                    f"Incompatible pixel format view: {self.pixel_format!r} ({old_bpp} B/texel) "
+                    f"cannot be viewed as {target_fmt!r} ({new_bpp} B/texel)"
+                )
+
+        if levels is None:
+            start, count = 0, self.mipmap_level_count
+        elif isinstance(levels, range):
+            if levels.step != 1:
+                raise ValueError(f"levels range must have step == 1, got step={levels.step}")
+            start, count = levels.start, len(levels)
+        elif isinstance(levels, (tuple, list)):
+            if len(levels) != 2:
+                raise ValueError(f"levels tuple must be (start, count), got {levels!r}")
+            start = utils.as_int(levels[0], "levels[0]")
+            count = utils.as_int(levels[1], "levels[1]")
+        else:
+            start = utils.as_int(levels, "levels")
+            count = 1
+
+        if start < 0 or count < 1 or start >= self.mipmap_level_count or start + count > self.mipmap_level_count:
+            raise ValueError(
+                f"Invalid mipmap level range (start={start}, count={count}) for texture with "
+                f"{self.mipmap_level_count} level(s)"
+            )
+
+        raw = self._tex.new_view(new_info.mtl_value, start, count)
+        mip_w = utils.mip_extent(self.width, start)
+        mip_h = utils.mip_extent(self.height, start) if self.dims >= 2 else 1
+        mip_d = utils.mip_extent(self.depth, start) if self.dims >= 3 else 1
+        return Texture(
+            raw, self.dims, target_fmt, mip_w, mip_h, mip_d, self._device,
+            readable=self.readable, writable=self.writable,
+            mipmap_level_count=count, pixel_format_view=self.pixel_format_view,
+            _root_mtl_ptr=self._root_mtl_ptr,
+            _base_mip_level=self._base_mip_level + start,
+        )
+
+    def generate_mipmaps(self, *, wait: bool = True) -> None:
+        """Generates all mipmap levels > 0 from level 0 on the GPU via
+        MTLBlitCommandEncoder::generateMipmaps. Requires mipmap_level_count > 1
+        and a filterable pixel format (float/half/Unorm/Snorm/sRGB, not Uint/Sint)."""
+        self._device.generate_mipmaps(self, wait=wait)
+
+    def upload(self, data: np.ndarray, *, level: int = 0) -> None:
+        """Writes data into an internal Shared staging Buffer (sub-allocated
+        from Device._staging_buffer()'s lazily-grown Heap -- see its docstring
+        for why Heap-staged blits beat CPU replaceRegion ~1.9-3.4x at 1080p/4K),
+        then blits it into mipmap `level` (default 0) of this texture via
+        upload_from_buffer(). The staging Buffer is unreferenced before this
+        returns (wait=True internally), keeping the staging Heap bounded to a
+        single upload. Works regardless of storage mode, including private=True."""
+        self._check_data_shape(data, level=level)
         arr = np.ascontiguousarray(data, dtype=self.dtype)
         buf = self._device._staging_buffer(arr.size, self.dtype)
         buf.contents[:] = arr.reshape(-1)
-        self.upload_from_buffer(buf)
+        self.upload_from_buffer(buf, level=level)
 
-    def upload_from_buffer(self, buf: "Buffer", offset: int = 0, wait: bool = True) -> None:
-        """Hardware-blit upload: copies buf's data into this texture via
-        MTLBlitCommandEncoder (Device.blit_upload_texture() in the C++
-        layer), instead of .upload()'s CPU-side replaceRegion copy. This
-        texture keeps its normal (possibly tiled/swizzled) internal layout
-        -- the blit engine retiles on the GPU side, concurrently with the
-        CPU, rather than the CPU computing that conversion inline.
-
-        buf must already hold this texture's data tightly packed (same
-        convention .upload() expects from an ndarray: dtype matching this
-        texture's per-channel dtype) starting at a byte offset into buf --
-        write it there with a plain buf.contents[:] = ... first, an
-        ordinary linear CPU memcpy. offset lets one larger buffer stage more
-        than one texture's data (e.g. buf sized for two textures, the second
-        uploaded via offset=first_texture_nbytes).
-
-        For maximum throughput: reuse a single Buffer across many calls if
-        you only need one result alive at a time (simplest, and just as
-        fast as any alternative -- write new data into it, call this,
-        repeat). If you need several independent Buffers alive
-        concurrently, allocate them from a Device.heap() sized for your
-        own concurrency instead of standalone Device.buffer()/.empty() --
-        see Heap's class docstring for the measured win (~1.9-3.4x at
-        1080p/4K) and why mtlpy doesn't do this for you automatically.
-
-        A thin wrapper around Device.blit_upload_texture(buf, self, ...) --
-        see that method if you'd rather call it directly on the Device."""
-        self._device.blit_upload_texture(buf, self, offset=offset, wait=wait)
+    def upload_from_buffer(self, buf: "Buffer", offset: int = 0, wait: bool = True, *,
+                           level: int = 0,
+                           origin: tuple[int, ...] | None = None,
+                           size: tuple[int, ...] | None = None) -> None:
+        """Hardware-blit upload: copies tightly packed texel data from buf
+        (starting at byte `offset`) into this texture (or a sub-region
+        specified by NumPy-order `origin`/`size` at mipmap `level`) via
+        MTLBlitCommandEncoder. Thin wrapper around Device.blit_upload_texture()."""
+        self._device.blit_upload_texture(
+            buf, self, offset=offset, wait=wait,
+            level=level, origin=origin, size=size,
+        )
 
     def optimize_for_gpu_access(self, wait: bool = True) -> None:
         """Encodes MTLBlitCommandEncoder.optimizeContentsForGPUAccess --
@@ -175,89 +245,55 @@ class Texture:
         next operation or Device.synchronize()."""
         self._device._dev.optimize_texture_for_gpu_access(self._tex, wait)
 
-    def copy_to(self, dst: "Texture", wait: bool = True) -> None:
+    def copy_to(self, dst: "Texture", wait: bool = True, *,
+                src_origin: tuple[int, ...] | None = None,
+                dst_origin: tuple[int, ...] | None = None,
+                size: tuple[int, ...] | None = None,
+                src_level: int | None = None,
+                dst_level: int | None = None) -> None:
         """Hardware-blit texture-to-texture copy (MTLBlitCommandEncoder::
-        copyFromTexture), the direct counterpart to upload_from_buffer()/
-        to_buffer() for the Texture<->Texture case -- moving raw bytes on
-        the GPU with no shader/format-conversion path involved, so unlike
-        to_buffer() this works for any pixel format (Unorm included) and any
-        combination of Shared/Private storage on either side. Useful for
-        e.g. copying a Shared texture (populated via upload()) to a Private
-        one (for Metal's more aggressive internal layout -- see
-        Device.empty_texture()'s private= param) without a CPU round trip.
+        copyFromTexture) -- moves raw bytes on the GPU with no shader/format
+        conversion. Works for any pixel format and any Shared/Private combination.
 
-        dst must already exist with the same pixel_format and shape as
-        self (create it with Device.empty_texture() first) -- this copies
-        into an existing texture, it doesn't allocate one.
+        With no region/level arguments, copies the entire texture and requires
+        dst.shape == self.shape: if both textures share the same
+        mipmap_level_count, all mipmap levels are copied; if mipmap_level_count
+        differs, only base level 0 is copied. With any of src_origin/dst_origin/
+        size/src_level/dst_level, copies the specified NumPy-order spatial
+        region from src_level to dst_level (src and dst may have different
+        overall shapes as long as the region fits in both)."""
+        self._device.copy_texture(
+            self, dst,
+            src_origin=src_origin, dst_origin=dst_origin, size=size,
+            src_level=src_level, dst_level=dst_level,
+            wait=wait,
+        )
 
-        Error reporting: raises GPUError before submitting if a prior
-        wait=False operation on the Device's default queue failed. With
-        wait=False, any GPU error from this blit is recorded and raised on the
-        next operation or Device.synchronize()."""
-        self._check_same_device(dst, "Destination texture")
-        if dst.pixel_format != self.pixel_format:
-            raise TypeError(
-                f"Destination pixel_format {dst.pixel_format!r} doesn't match "
-                f"source pixel_format {self.pixel_format!r}"
-            )
-        if dst.shape != self.shape:
-            raise ValueError(
-                f"Destination shape {dst.shape} doesn't match source shape {self.shape}"
-            )
-        self._device._dev.copy_texture(self._tex, dst._tex, wait)
+    def download_to_buffer(self, buf: "Buffer", offset: int = 0, wait: bool = True, *,
+                           level: int = 0,
+                           origin: tuple[int, ...] | None = None,
+                           size: tuple[int, ...] | None = None) -> None:
+        """Hardware-blit download: copies pixel data from this texture (or a
+        sub-region specified by NumPy-order `origin`/`size` at mipmap `level`)
+        into buf starting at byte `offset` via MTLBlitCommandEncoder. Thin
+        wrapper around Device.blit_download_texture()."""
+        self._device.blit_download_texture(
+            self, buf, offset=offset, wait=wait,
+            level=level, origin=origin, size=size,
+        )
 
-    def download_to_buffer(self, buf: "Buffer", offset: int = 0, wait: bool = True) -> None:
-        """Hardware-blit download: the read counterpart to
-        upload_from_buffer() -- copies this texture's pixel data into buf
-        via MTLBlitCommandEncoder, instead of .download()'s CPU-side
-        getBytes() copy or to_buffer()'s compute-kernel readback. See
-        Device.blit_download_texture()'s docstring for the
-        concrete advantages over the latter (no compute dispatch, works
-        even with readable=False, lands in a buffer you already own).
-
-        buf must already have room for this texture's tightly packed bytes
-        (dtype matching this texture's per-channel dtype) starting at a
-        byte offset into buf -- same layout/offset contract as
-        upload_from_buffer(), reversed. A thin wrapper around
-        Device.blit_download_texture(self, buf, ...).
-
-        For maximum throughput, same guidance as upload_from_buffer(): a
-        single reused Buffer if you only need one result alive at a time,
-        or a Device.heap() sized for your own concurrency if you need
-        several independent results alive at once -- see Heap's class
-        docstring for the measured win (~1.5-2.4x) and why this isn't
-        automatic inside .download()."""
-        self._device.blit_download_texture(self, buf, offset=offset, wait=wait)
-
-    def download(self) -> np.ndarray:
-        """Hardware blit into an internal Shared staging Buffer
-        (sub-allocated from Device._staging_buffer()'s lazily-grown Heap --
-        see its docstring), then a plain CPU copy out of that Buffer's
-        .numpy() into an ordinary, independent array -- instead of
-        MTL::Texture::getBytes(), which this project used before measuring
-        that a Heap-staged blit (even with the extra copy-out) beats it:
-        getBytes() is a real CPU-bound copy that scales with image size,
-        while a blit's cost is mostly fixed per-call overhead that barely
-        grows with size -- measured ~1.2-1.5x faster at every size tested
-        (net of the copy-out; the copy costs real time, see this method's
-        history for numbers without it, but doesn't erase the win). Also
-        works regardless of this texture's storage mode, including
-        private=True -- getBytes() can't touch Private storage at all.
-
-        The copy-out (not a zero-copy view, unlike Buffer.numpy() and
-        unlike a naive "just return the staging Buffer's .numpy()") is
-        deliberate: it's what lets this Device's staging Heap stay small
-        and fixed regardless of how many .download() results you hold
-        onto simultaneously, since each call's staging Buffer is provably
-        unreferenced (and so immediately freed, and its heap space
-        reclaimed) the instant this returns -- a *reused* result-holding
-        Buffer would instead need capacity for however many results are
-        alive at once, which only the caller can size correctly (see
-        Heap's class docstring for that case, via download_to_buffer())."""
-        n = utils.shape_size(self.shape)
+    def download(self, *, level: int = 0) -> np.ndarray:
+        """Hardware blit of mipmap `level` (default 0) into an internal Shared
+        staging Buffer (sub-allocated from Device._staging_buffer()'s Heap --
+        measured ~1.2-1.5x faster than CPU getBytes() net of the copy-out),
+        then copies out into an independent NumPy array so the staging Buffer
+        is freed immediately and the staging Heap stays bounded. Works
+        regardless of storage mode, including private=True."""
+        shape = self.mip_shape(level)
+        n = utils.shape_size(shape)
         buf = self._device._staging_buffer(n, self.dtype)
-        self.download_to_buffer(buf)
-        return buf.numpy().reshape(self.shape).copy()
+        self.download_to_buffer(buf, level=level)
+        return buf.numpy().reshape(shape).copy()
 
     def numpy(self) -> np.ndarray:
         """Alias for .download() -- see the class docstring for why this
@@ -287,8 +323,9 @@ class Texture:
 
     def __repr__(self) -> str:
         private = ", private" if self.is_private else ""
+        levels = f", levels={self.mipmap_level_count}" if self.mipmap_level_count > 1 else ""
         return (f"Texture(shape={self.shape}, pixel_format={self.pixel_format!r}, "
-                f"dtype={self.dtype}{private})")
+                f"dtype={self.dtype}{levels}{private})")
 
 
 class Sampler:

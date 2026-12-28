@@ -1,5 +1,6 @@
 #pragma once
 #include <Metal/Metal.hpp>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,7 @@ class Fence;
 class BinaryArchive;
 class CaptureScope;
 class MPSImageFactory;
+struct FunctionConstantSpec;
 
 class Device {
 public:
@@ -48,64 +50,62 @@ public:
 
     // archive (default nullptr) -- see BinaryArchive's class doc comment
     // and PipelineCache::get_or_create's extra_archive param.
+    // constants (default empty) -- Metal function constant specializations.
     Pipeline* compile(const std::string& source, const std::string& function_name,
-                       BinaryArchive* archive = nullptr);
+                       BinaryArchive* archive = nullptr,
+                       const std::vector<FunctionConstantSpec>& constants = {});
 
     // dims is 1/2/3 (see Texture); pixel_format is a raw MTL::PixelFormat
     // value (see src/mtlpy/utils.py's pixel format table). usage/
     // private_storage -- see Texture's constructor in texture.h.
     Texture* create_texture(uint32_t dims, uint32_t pixel_format,
                              uint32_t width, uint32_t height, uint32_t depth,
-                             uint32_t usage, bool private_storage);
+                             uint32_t usage, bool private_storage,
+                             uint32_t mipmap_levels = 1);
 
-    // Hardware-blit upload: copies buf's memory into tex via
-    // MTLBlitCommandEncoder rather than Texture::upload()'s CPU-side
-    // replaceRegion. tex keeps its normal (possibly tiled/swizzled)
-    // internal layout -- the blit engine does the retiling on the GPU side,
-    // concurrently with the CPU, instead of the CPU computing it inline.
-    // bytes_per_row/bytes_per_image describe buf's layout starting at
-    // offset (src/mtlpy/texture.py computes these as tightly packed, same
-    // convention as Texture::upload's bytes_per_row).
+    // Hardware-blit Buffer -> Texture upload (MTLBlitCommandEncoder::copyFromBuffer).
+    // Whole-texture (level 0) and explicit mip/sub-region variants; offset must be a
+    // multiple of the texture's bytes-per-texel.
     void blit_upload_texture(Buffer* buf, size_t offset, Texture* tex,
                               size_t bytes_per_row, size_t bytes_per_image, bool wait);
+    void blit_upload_texture_region(Buffer* buf, size_t offset, Texture* tex,
+                                    uint32_t level, std::array<uint32_t, 3> origin,
+                                    std::array<uint32_t, 3> size,
+                                    size_t bytes_per_row, size_t bytes_per_image, bool wait);
 
-    // The read counterpart to blit_upload_texture(): hardware-blit copy of
-    // tex's pixel data into buf (MTLBlitCommandEncoder::copyFromTexture,
-    // texture-to-buffer overload) starting at offset, instead of
-    // Texture::download()'s CPU-side getBytes(). Moves raw bytes with no
-    // shader/format-conversion pass, so -- like copy_texture() below --
-    // this works for any pixel format (Unorm included, unlike
-    // buffer_from_texture()'s compute-kernel readback) and any combination
-    // of Shared/Private storage on either side. bytes_per_row/
-    // bytes_per_image describe buf's layout starting at offset, same
-    // convention as blit_upload_texture's.
+    // Hardware-blit Texture -> Buffer download (MTLBlitCommandEncoder::copyFromTexture).
     void blit_download_texture(Texture* tex, Buffer* buf, size_t offset,
                                 size_t bytes_per_row, size_t bytes_per_image, bool wait);
+    void blit_download_texture_region(Texture* tex, uint32_t level,
+                                      std::array<uint32_t, 3> origin,
+                                      std::array<uint32_t, 3> size,
+                                      Buffer* buf, size_t offset,
+                                      size_t bytes_per_row, size_t bytes_per_image, bool wait);
 
-    // Encodes MTLBlitCommandEncoder::optimizeContentsForGPUAccess -- lets
-    // Metal repack a texture's contents into its preferred GPU-side layout
-    // after the fact. Private-storage textures already get this for free at
-    // creation (per Apple's docs); this exists for the Shared-storage case,
-    // which doesn't. tex's contents must already be populated (upload()/
-    // upload_from_buffer()) before calling this.
+    // Hints Metal to repack a Shared texture's contents into its preferred GPU layout.
     void optimize_texture_for_gpu_access(Texture* tex, bool wait);
 
-    // Hardware-blit texture-to-texture copy (MTLBlitCommandEncoder::
-    // copyFromTexture, whole-texture overload): src and dst must already
-    // match in pixel format and dimensions -- this moves raw bytes, no
-    // shader/format-conversion path, so it works for any pixel format
-    // (including Unorm, unlike Texture::to_buffer()) and any combination of
-    // Shared/Private storage on either side.
+    // Hardware-blit Texture -> Texture copy (whole-texture or explicit mip/sub-region).
     void copy_texture(Texture* src, Texture* dst, bool wait);
+    void copy_texture_region(Texture* src, uint32_t src_level,
+                             std::array<uint32_t, 3> src_origin,
+                             std::array<uint32_t, 3> size,
+                             Texture* dst, uint32_t dst_level,
+                             std::array<uint32_t, 3> dst_origin,
+                             bool wait);
 
-    // Hardware-blit buffer-to-buffer copy (MTLBlitCommandEncoder::
-    // copyFromBuffer) -- the Buffer counterpart to copy_texture(), and the
-    // mechanism Buffer.to_storage() (src/mtlpy/buffer.py) uses to
-    // materialize a CPU-readable Shared copy of a Private/Managed Buffer.
-    // Works for any combination of storage modes on either side, same as
-    // copy_texture().
+    // Hardware-blit Buffer -> Buffer copy (works across any storage modes).
     void copy_buffer(Buffer* src, size_t src_offset, Buffer* dst, size_t dst_offset,
                       size_t size_bytes, bool wait);
+
+    // Hardware-blit byte fill (MTLBlitCommandEncoder::fillBuffer) for any storage mode.
+    void fill_buffer(Buffer* buf, uint8_t value, size_t offset, size_t size_bytes, bool wait);
+
+    // Generates mipmap levels 1..N-1 from level 0 (MTLBlitCommandEncoder::generateMipmaps).
+    void generate_mipmaps(Texture* tex, bool wait);
+
+    // Synchronizes GPU writes to CPU mirror for a Managed buffer (no-op for Shared/Private).
+    void synchronize_buffer(Buffer* buf, bool wait);
 
     Sampler* create_sampler(bool linear, bool repeat);
 
@@ -146,6 +146,7 @@ public:
     const std::string& pipeline_cache_path() const;
 
     uint32_t max_threads_per_threadgroup() const;
+    size_t   max_threadgroup_memory_length() const;
 
     // path (default std::nullopt) overrides the destination for this call
     // only -- see PipelineCache::flush().
