@@ -40,42 +40,116 @@ class Buffer:
         self._device.copy_buffer(self, dst, size_bytes=nbytes)
         return dst
 
+    def fill(self, value: int = 0, *, offset: int = 0, size_bytes: int | None = None,
+             wait: bool = True) -> None:
+        """Fills a byte range of this Buffer on the GPU via
+        MTLBlitCommandEncoder::fillBuffer (works for any storage mode including
+        PRIVATE). value is a single byte in [0, 255] (default 0 for zeroing).
+        Note: Apple Silicon supports 1-byte granularity; non-Apple macOS GPUs
+        require offset and size_bytes to be multiples of 4 bytes."""
+        self._device.fill_buffer(self, value, offset=offset, size_bytes=size_bytes, wait=wait)
+
+    def write(self, data: np.ndarray, *, offset: int = 0) -> None:
+        """Writes `data` into this Buffer starting at byte `offset`, handling
+        all storage modes cleanly:
+        - SHARED: copies directly into unified memory (CPU-side write, like
+          `buf.contents[:] = ...`; prior async GPU errors are reported on the
+          next GPU submission or `Device.synchronize()`).
+        - MANAGED: copies into the CPU mirror and calls did_modify_range() so
+          the GPU sees the updated bytes (CPU-side write).
+        - PRIVATE: stages into a temporary Shared buffer and GPU-blits at
+          `offset` (surfaces any prior async GPUError)."""
+        off = utils.as_int(offset, "offset")
+        if off < 0:
+            raise ValueError(f"offset must be >= 0, got {off}")
+        arr = np.ascontiguousarray(data, dtype=self.dtype)
+        nbytes = arr.nbytes
+        total = self.size * self.dtype.itemsize
+        if off + nbytes > total:
+            raise ValueError(
+                f"write of {nbytes} bytes at offset {off} exceeds {total}-byte buffer"
+            )
+        if nbytes == 0:
+            return
+        if self.storage == StorageMode.SHARED:
+            ctypes.memmove(self._buf.data_ptr + off, arr.ctypes.data, nbytes)
+        elif self.storage == StorageMode.MANAGED:
+            ctypes.memmove(self._buf.managed_data_ptr + off, arr.ctypes.data, nbytes)
+            self._buf.did_modify_range(off, nbytes)
+        else:
+            staging = self._device.empty(nbytes, np.uint8)
+            ctypes.memmove(staging._buf.data_ptr, arr.ctypes.data, nbytes)
+            self._device.copy_buffer(staging, self, src_offset=0, dst_offset=off, size_bytes=nbytes)
+
+    def synchronize(self, *, wait: bool = True) -> None:
+        """Synchronizes GPU writes to CPU-visible memory for a MANAGED Buffer
+        via MTLBlitCommandEncoder::synchronizeResource (no-op for SHARED/PRIVATE)."""
+        self._device.synchronize_resource(self, wait=wait)
+
+    def did_modify_range(self, offset: int = 0, size_bytes: int | None = None) -> None:
+        """Notifies Metal that CPU wrote [offset, offset + size_bytes) in a
+        MANAGED Buffer so discrete GPUs flush CPU writes before the next GPU use.
+        Most Python callers should use Buffer.write() (which calls this
+        automatically); this method is exposed for native-interop callers that
+        write through mtl_ptr directly. No-op for SHARED; raises ValueError for
+        PRIVATE or out-of-range bounds."""
+        offset = utils.as_int(offset, "offset")
+        total = self.size * self.dtype.itemsize
+        if size_bytes is None:
+            if offset < 0 or offset > total:
+                raise ValueError(f"offset {offset} out of range for {total}-byte buffer")
+            size_bytes = total - offset
+        else:
+            size_bytes = utils.as_int(size_bytes, "size_bytes")
+        if offset < 0 or size_bytes < 0:
+            raise ValueError(f"offset ({offset}) and size_bytes ({size_bytes}) must be >= 0")
+        self._buf.did_modify_range(offset, size_bytes)
+
     @property
     def contents(self) -> np.ndarray:
-        """CPU-visible flat view over this Buffer's data. For a Shared
-        Buffer, this is a live, writable, zero-copy view over the actual GPU
-        memory -- writes here are writes to what the GPU sees, no separate
-        flush needed. A Private/Managed Buffer has no CPU memory that's safe
-        to read directly (see StorageMode's docstring), so this
-        transparently materializes a Shared copy first via to_storage() --
-        safe to call either way, but for those two storage modes the result
-        is a disconnected, read-only snapshot: it's marked non-writeable
-        (assigning into it raises ValueError) precisely because a write
-        there would silently vanish instead of reaching this Buffer's actual
-        memory -- neither further GPU writes to this Buffer nor writes to
-        the returned array could ever affect the other. To write into a
-        Private/Managed Buffer, upload into a Shared staging Buffer and
-        .to_storage() it, or write via a compute kernel.
+        """CPU-visible flat view/snapshot of this Buffer's data.
 
-        Calling this repeatedly on the same Private/Managed Buffer redoes
-        the full allocate + blit-copy + wait round trip every time (nothing
-        is cached on this Buffer) -- if you need the data more than once,
-        save the returned array instead of calling .contents/.numpy() again."""
-        buf        = self.to_storage(StorageMode.SHARED)
-        nbytes     = buf.size * buf.dtype.itemsize
-        ctypes_arr = (ctypes.c_byte * nbytes).from_address(buf._buf.data_ptr)
-        # Keeps the (possibly materialized) Buffer alive. On ctypes_arr, not
-        # just arr: NumPy collapses a view's .base past arr when the view is
-        # a plain ndarray (np.asarray(arr), arr.view(np.ndarray)), so arr may
-        # be freed while its memory is still in use. ctypes_arr can't be.
-        ctypes_arr._mtlpy_buf = buf
-        arr        = np.ctypeslib.as_array(ctypes_arr).view(buf.dtype).view(_BackedArray)
-        arr._mtlpy_buf = buf
-        if buf is not self:
-            # buf is a throwaway snapshot to_storage() just materialized --
-            # writing into it would silently never reach self's real memory,
-            # so make that impossible instead of a silent no-op.
+        - SHARED: live, writable, zero-copy view over the actual GPU memory --
+          writes here are immediately visible to the GPU.
+        - MANAGED: synchronizes GPU writes in place via synchronizeResource()
+          and copies out an independent read-only snapshot (no second Metal
+          buffer allocation or GPU blit copy). Subsequent GPU writes will not
+          mutate an earlier snapshot; use Buffer.write() to write CPU data.
+        - PRIVATE: transparently materializes a read-only Shared snapshot via
+          to_storage() (repeating an allocation, GPU blit, and wait on each
+          access -- call to_storage(StorageMode.SHARED) once if you need to
+          read it repeatedly).
+
+        Assigning into a non-Shared array raises ValueError."""
+        nbytes = self.size * self.dtype.itemsize
+        if self.storage == StorageMode.SHARED:
+            buf = self
+            ptr = buf._buf.data_ptr
+            ctypes_arr = (ctypes.c_byte * nbytes).from_address(ptr)
+            # Keeps the Buffer alive. On ctypes_arr, not just arr: NumPy
+            # collapses a view's .base past arr when the view is a plain
+            # ndarray (np.asarray(arr), arr.view(np.ndarray)), so arr may be
+            # freed while its memory is still in use. ctypes_arr can't be.
+            ctypes_arr._mtlpy_buf = buf
+            arr = np.ctypeslib.as_array(ctypes_arr).view(buf.dtype).view(_BackedArray)
+            arr._mtlpy_buf = buf
+            return arr
+        if self.storage == StorageMode.MANAGED:
+            self._device.synchronize_resource(self, wait=True)
+            ptr = self._buf.managed_data_ptr
+            ctypes_arr = (ctypes.c_byte * nbytes).from_address(ptr)
+            # Copy out into an independent read-only snapshot so subsequent GPU
+            # writes/syncs never mutate an earlier snapshot.
+            arr = np.ctypeslib.as_array(ctypes_arr).view(self.dtype).copy()
             arr.flags.writeable = False
+            return arr
+        buf = self.to_storage(StorageMode.SHARED)
+        ptr = buf._buf.data_ptr
+        ctypes_arr = (ctypes.c_byte * nbytes).from_address(ptr)
+        ctypes_arr._mtlpy_buf = buf
+        arr = np.ctypeslib.as_array(ctypes_arr).view(buf.dtype).view(_BackedArray)
+        arr._mtlpy_buf = buf
+        arr.flags.writeable = False
         return arr
 
     def numpy(self) -> np.ndarray:

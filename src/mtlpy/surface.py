@@ -235,7 +235,7 @@ class Surface:
             raise ValueError(f"Surface.present needs a 2D texture, got {texture.dims}D")
         if not texture.readable:
             raise ValueError("Surface.present needs a texture created with readable=True")
-        if texture.msl_scalar_type == "uint":
+        if texture.msl_scalar_type in ("uint", "int"):
             raise ValueError(
                 f"Can't display integer texture format '{texture.pixel_format}' "
                 f"directly -- convert to a normalized/float format first")

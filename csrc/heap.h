@@ -32,7 +32,7 @@ public:
     // bool would otherwise pick.
     Texture* new_texture(uint32_t dims, uint32_t pixel_format,
                           uint32_t width, uint32_t height, uint32_t depth,
-                          uint32_t usage);
+                          uint32_t usage, uint32_t mipmap_levels = 1);
 
     size_t   size()         const;
     size_t   used_size()    const;

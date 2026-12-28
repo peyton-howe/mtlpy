@@ -37,4 +37,24 @@ void* Buffer::contents_ptr() const {
     return buf_->contents();
 }
 
+void* Buffer::managed_contents_ptr() const {
+    if (storage_mode_ != MTL::StorageModeManaged)
+        throw std::runtime_error(
+            "managed_contents_ptr() requires Managed storage");
+    return buf_->contents();
+}
+
+void Buffer::did_modify_range(size_t offset, size_t size_bytes) {
+    if (offset > size_bytes_ || size_bytes > size_bytes_ - offset)
+        throw std::invalid_argument(
+            "did_modify_range: offset + size_bytes exceeds buffer size_bytes");
+    if (storage_mode_ == MTL::StorageModePrivate)
+        throw std::invalid_argument(
+            "did_modify_range() is not valid on a Private-storage Buffer");
+    if (storage_mode_ == MTL::StorageModeManaged && size_bytes > 0) {
+        PoolGuard guard;
+        buf_->didModifyRange(NS::Range::Make(offset, size_bytes));
+    }
+}
+
 } // namespace mtlpy
