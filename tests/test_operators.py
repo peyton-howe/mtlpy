@@ -194,8 +194,8 @@ def test_cross_device_binary_op_raises():
 
 @pytest.mark.parametrize("n", [1, 2, 3, 7, 17, 33, 1023, 1024, 1025])
 def test_reductions_odd_and_pow2_sizes(device, n):
-    # Exercises operators._reduce's pairwise-tree odd-leftover handling
-    # across sizes that land on both sides of several halving boundaries.
+    # Exercises single- and two-stage threadgroup reductions across sizes that
+    # land on both sides of threadgroup and block-count boundaries.
     rng = np.random.default_rng(n)
     x_np = (rng.random(n, dtype=np.float32) * 10 - 5).astype(np.float32)
     x = device.buffer(x_np)

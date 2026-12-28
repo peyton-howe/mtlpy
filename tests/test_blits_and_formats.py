@@ -320,16 +320,31 @@ def test_copy_texture_overlap_and_mip_counts(device):
     arr = np.arange(8 * 8, dtype=np.float32).reshape(8, 8)
     tex = device.texture(arr, "r32Float")
 
-    # Overlapping self-copy is rejected
+    # Overlapping self-copy is rejected (including through Texture.view() chains)
     with pytest.raises(ValueError, match="Overlapping"):
         tex.copy_to(tex)
     with pytest.raises(ValueError, match="Overlapping"):
         tex.copy_to(tex, src_origin=(0, 0), dst_origin=(2, 2), size=(4, 4))
+    tex_v = tex.view()
+    tex_vv = tex_v.view()
+    with pytest.raises(ValueError, match="Overlapping"):
+        tex.copy_to(tex_v)
+    with pytest.raises(ValueError, match="Overlapping"):
+        tex.copy_to(tex_vv, src_origin=(0, 0), dst_origin=(1, 1), size=(4, 4))
 
     # Non-overlapping self-copy succeeds (copy left half onto right half)
     tex.copy_to(tex, src_origin=(0, 0), dst_origin=(0, 4), size=(8, 4))
     got = tex.download()
     np.testing.assert_array_equal(got[:, 4:], arr[:, :4])
+
+    # Non-overlapping mip-level view copy succeeds (level 0 region -> level 1 view)
+    mip_t = device.texture(np.full((8, 8), 3.0, dtype=np.float32), "r32Float", mipmapped=True)
+    mip_v1 = mip_t.view(levels=1)
+    mip_t.copy_to(mip_v1, src_origin=(0, 0), dst_origin=(0, 0), size=(4, 4))
+    np.testing.assert_allclose(mip_t.download(level=1), 3.0)
+    # Overlapping via mip view back into same underlying mip level is rejected
+    with pytest.raises(ValueError, match="Overlapping"):
+        mip_v1.copy_to(mip_t, src_level=0, dst_level=1, src_origin=(0, 0), dst_origin=(1, 1), size=(2, 2))
 
     # Whole-texture copy with matching mipmap counts copies ALL levels
     src_mip = device.texture(np.full((8, 8), 5.0, dtype=np.float32), "r32Float", mipmapped=True)

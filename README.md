@@ -70,7 +70,7 @@ src/mtlpy/          Python package (src layout, for PyPI)
   sync.py               Queue, Event, SharedEvent, SharedEventHandle, Fence: advanced synchronization
   binary_archive.py     BinaryArchive: explicit user-managed pipeline archive
   capture.py             Capture, CaptureScope: GPU frame capture
-  operators.py          sqrt/cos/sin/tan/exp/log, sum/max/min/mean reductions
+  operators.py          add/sub/mul/div, sqrt/cos/sin/tan/exp/log, clip, where, axis-aware reductions & argmax/argmin
   shader.py             Generates Metal Shading Language source per dtype/texture type
   utils.py              NumPy dtype <-> Metal type/pixel format mapping
 tests/               pytest suite
@@ -106,16 +106,20 @@ modes.
 
 - **Elementwise operators**: `+`, `-`, `*`, `/`, unary `-`, and in-place
   `+=`/`-=`/`*=`/`/=` (which dispatch in-place, into the same `Buffer`, with
-  no extra allocation) on `Buffer` — each also works with a NumPy/Python
-  scalar on either side (`buf + 5.0`, `5.0 - buf`), not just `Buffer op
-  Buffer`. Plus `sqrt`, `cos`, `sin`, `tan`, `exp`, `log`, and `astype` for
-  dtype conversion.
-- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` (against another `Buffer`
-  or a scalar) return a `bool` `Buffer`, matching NumPy's `ndarray`
-  convention — which also makes `Buffer` unhashable, same tradeoff NumPy
-  makes.
-- **Reductions**: `operators.sum`/`max`/`min`/`mean` — an O(log n) multi-pass
-  tree reduction returning a plain Python scalar.
+  no extra output allocation) on `Buffer` — supporting NumPy-style broadcasting
+  across `Buffer` shapes as well as scalars on either side (`buf + 5.0`,
+  `5.0 - buf`). Plus functional `operators.add`/`sub`/`mul`/`div`,
+  `sqrt`/`cos`/`sin`/`tan`/`exp`/`log`, `clip`, and `where` (all accepting an
+  optional `out=` `Buffer` to avoid allocating the output buffer in hot loops),
+  and `Buffer.astype` for dtype conversion.
+- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` (broadcast-aware across
+  `Buffer`s or against a scalar) return a `bool` `Buffer`, matching NumPy's
+  `ndarray` convention — which also makes `Buffer` unhashable, same tradeoff
+  NumPy makes.
+- **Reductions**: `operators.sum`/`max`/`min`/`mean`/`argmax`/`argmin` —
+  threadgroup-parallel GPU reductions supporting `axis=`, `keepdims=`, and
+  optional `out=` buffers (returning a Python scalar when
+  `axis=None, keepdims=False, out=None`, or a `Buffer` otherwise).
 - **Custom kernels**: compile and dispatch arbitrary Metal Shading Language
   source directly (see [Custom kernels](#custom-kernels) below).
   `Pipeline.run` validates the buffer/texture/sampler counts against the
@@ -335,12 +339,13 @@ reshaping a flat contiguous array is always a view in NumPy, never a copy, so
 none of this allocates or duplicates GPU memory. `.reshape()` similarly
 shares the same `MTL::Buffer` rather than reallocating.
 
-Elementwise operators (`+`, `-`, `*`, comparisons, ...) check `.size`, not
-`.shape` — a Metal buffer has no shape of its own (it's just bytes), so two
-buffers with equal flat size but different declared `.shape` are still valid
-operands; the result takes the first operand's `.shape`. `.shape` is
-purely Python-side bookkeeping layered on top, not something Metal itself
-knows about.
+Elementwise operators (`+`, `-`, `*`, `/`, comparisons, `operators.add`–`div`,
+`clip`, `where`) support NumPy-style broadcasting across `Buffer.shape` (for
+example, `(4, 6) + (6,)`, `(4, 1) * (1, 6)`, or `(N, 1) + (N,)` -> `(N, N)`).
+When two buffers have equal `.size` with non-broadcastable shapes (such as
+`(4, 6)` and `(24,)`), binary ops fall back to flat elementwise execution
+taking the first operand's shape. Pass `out=` to `operators.*` functions to
+reuse an existing output `Buffer` in hot loops without reallocating the output.
 
 ## Zero-copy interop with other GPU libraries
 
@@ -522,7 +527,7 @@ throughput" below):
 | `Buffer` -> `Buffer` | `device.copy_buffer(src, dst, src_offset=, dst_offset=, size_bytes=)` | GPU blit | Hardware copy between any storage modes and byte ranges |
 | `Buffer` -> Texture | `tex.upload_from_buffer(buf, offset=, level=, origin=, size=)` / `device.blit_upload_texture(buf, tex, ...)` | GPU blit | Supports full mip levels or partial NumPy-order `(y, x)` / `(z, y, x)` sub-regions |
 | Texture -> `Buffer` | `tex.download_to_buffer(buf, offset=, level=, origin=, size=)` / `device.blit_download_texture(tex, buf, ...)` | GPU blit | Works on any pixel format (`Unorm`/`Snorm`/sRGB included), storage mode, or `readable=False`, including partial sub-regions and mip levels |
-| Texture -> `Buffer` | `tex.to_buffer()` | GPU compute kernel | Requires `readable=True` (the copy kernel does `texture.read()`); otherwise `download_to_buffer()` above is faster (no pipeline dispatch) |
+| Texture -> `Buffer` | `tex.to_buffer()` | GPU compute / blit | Requires `readable=True`; uses a compute kernel for standard formats and a byte-exact blit for sRGB/BGRA/Snorm formats. Use `download_to_buffer()` above to write into a buffer you already own |
 | Texture -> Texture | `src.copy_to(dst, src_origin=, dst_origin=, size=, src_level=, dst_level=)` / `device.copy_texture(...)` | GPU blit | Full-texture or partial region/mip-level copy across any pixel format and `Shared`/`Private` combination |
 | Mipmap generation | `tex.generate_mipmaps()` / `device.generate_mipmaps(tex)` | GPU blit | Generates mip levels `1..N-1` from level `0` on the GPU for filterable formats |
 | Managed sync & write | `buf.write(data, offset=)` / `buf.synchronize()` / `device.synchronize_resource(buf)` / `buf.did_modify_range(...)` | GPU blit / CPU mirror | CPU writes across all storage modes (auto-flushing `MANAGED` via `didModifyRange`) and explicit GPU→CPU synchronization |
@@ -550,11 +555,12 @@ while running:
     consume(out.contents)              # in-place read, no realloc
 ```
 
-The out-of-place convenience operators (`a + b`, `operators.sqrt(a)`,
-`astype`, etc.) don't follow this pattern — each call allocates a fresh
-output `Buffer` internally, which is fine for one-off use but wasteful in a
-tight loop. The in-place operators (`a += b`, `a *= 2.0`, ...) do reuse `a`'s
-own buffer with no extra allocation, if that fits your loop. See
+The out-of-place convenience operators (`a + b`, `Buffer.astype`, etc.) allocate
+a fresh output `Buffer` on each call — fine for one-off use, but wasteful in a
+tight loop. To avoid reallocating the output buffer in hot loops, pass `out=`
+to `operators.*` functions (`operators.sqrt(a, out=out)`,
+`operators.add(a, b, out=out)`, `operators.clip(...)`, etc.), or use the
+in-place operators (`a += b`, `a *= 2.0`, ...) when updating `a` in place. See
 `examples/reuse_buffers.py`.
 
 ## Maximum throughput with several buffers alive at once: `Device.heap()`
@@ -1012,10 +1018,17 @@ active.
 pytest tests/
 ```
 
-- `test_basic.py` / `test_operators.py` — correctness for every operator
-  (arithmetic, scalar broadcasting, comparisons, in-place, reductions),
+- `test_basic.py` / `test_operators.py` / `test_operators_extended.py` —
+  correctness for every operator (arithmetic, N-D broadcasting, comparisons,
+  in-place, `out=`, `clip`, `where`, axis-aware reductions, `argmax`/`argmin`),
   dtype, and `astype` conversion, plus error handling for mismatched buffer
   sizes/dtypes/devices and wrong kernel argument counts.
+- `test_constants_and_tgmem.py` — compile-time `MTLFunctionConstantValues`
+  specialization, dynamic `threadgroup_memory` allocation/reflection, and
+  `MTL_DEBUG_LAYER=1` validation.
+- `test_blits_and_formats.py` — all 41 pixel formats, `fill_buffer`, partial
+  region & mip-level texture blits, `generate_mipmaps`, `Texture.view()`,
+  `MANAGED` synchronization & `Buffer.write()`, and `MTL_DEBUG_LAYER=1` checks.
 - `test_async.py` / `test_async_errors.py` — `wait=False` dispatch ordering,
   async `GPUError` reporting across all submission paths, `Device.synchronize()`
   / `Queue.synchronize()`, `SharedEvent.wait()` error surfacing, and cleanup

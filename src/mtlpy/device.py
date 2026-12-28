@@ -119,6 +119,99 @@ def _texture_buffer_layout(
     return off, lvl, mtl_origin, mtl_size, bytes_per_row, bytes_per_image
 
 
+def _broadcast_strides(shape: tuple[int, ...], out_shape: tuple[int, ...]) -> list[int]:
+    """Computes right-aligned C-contiguous element strides for broadcasting
+    `shape` into `out_shape` (stride 0 along broadcast dimensions of size 1)."""
+    ndim = len(out_shape)
+    pad = ndim - len(shape)
+    padded = (1,) * pad + shape
+    # Compute natural C-contiguous strides for `padded`
+    nat = [0] * ndim
+    stride = 1
+    for d in range(ndim - 1, -1, -1):
+        nat[d] = stride
+        stride *= padded[d]
+    return [0 if padded[d] == 1 else nat[d] for d in range(ndim)]
+
+
+def _pack_broadcast_meta(out_shape: tuple[int, ...], *in_shapes: tuple[int, ...]) -> np.ndarray:
+    """Packs [ndim, *out_shape, *strides_0, *strides_1, ...] into a uint64 array."""
+    ndim = len(out_shape)
+    meta: list[int] = [ndim, *out_shape]
+    for s in in_shapes:
+        meta.extend(_broadcast_strides(s, out_shape))
+    return np.array(meta, dtype=np.uint64)
+
+
+def _check_scalar_operand(val, name: str = "scalar") -> None:
+    """Rejects None and non-scalar array-like objects where a scalar is expected."""
+    if val is None or isinstance(val, (str, bytes)):
+        raise TypeError(f"{name} must be a scalar number or bool, got {type(val).__name__}")
+    if np.ndim(val) != 0:
+        raise TypeError(
+            f"{name} must be a Buffer or scalar, got {type(val).__name__} with shape {np.shape(val)}"
+        )
+
+
+def _validate_out_buffer(out: Buffer, expected_shape: tuple[int, ...],
+                         expected_dtype: np.dtype, device: Device,
+                         disallow_alias: tuple[Buffer, ...] = ()) -> None:
+    if not isinstance(out, Buffer):
+        raise TypeError(f"out must be a Buffer, got {type(out).__name__}")
+    if out._device is not device:
+        raise ValueError(
+            "out Buffer belongs to a different Device instance -- Metal does not "
+            "allow sharing resources across MTLDevice objects"
+        )
+    if out.dtype != np.dtype(expected_dtype):
+        raise TypeError(
+            f"out Buffer dtype {out.dtype} does not match expected dtype {np.dtype(expected_dtype)}"
+        )
+    if out.shape != expected_shape:
+        raise ValueError(
+            f"out Buffer shape {out.shape} does not match expected shape {expected_shape}"
+        )
+    for inp in disallow_alias:
+        if out._buf is inp._buf:
+            raise ValueError("out Buffer cannot alias an input Buffer for this operation")
+
+
+_BROADCAST_BINARY_KERNELS = {
+    "add": ("add_broadcast", shader.add_broadcast_kernel),
+    "sub": ("sub_broadcast", shader.sub_broadcast_kernel),
+    "mul": ("mul_broadcast", shader.mul_broadcast_kernel),
+    "div": ("div_broadcast", shader.div_broadcast_kernel),
+}
+
+_BROADCAST_COMPARE_KERNELS = {
+    "eq": ("eq_broadcast", shader.eq_broadcast_kernel),
+    "ne": ("ne_broadcast", shader.ne_broadcast_kernel),
+    "lt": ("lt_broadcast", shader.lt_broadcast_kernel),
+    "le": ("le_broadcast", shader.le_broadcast_kernel),
+    "gt": ("gt_broadcast", shader.gt_broadcast_kernel),
+    "ge": ("ge_broadcast", shader.ge_broadcast_kernel),
+}
+
+
+def _resolve_binary_shapes(a: Buffer, b: Buffer) -> tuple[tuple[int, ...], bool]:
+    """Resolves output shape for a binary Buffer op.
+    Uses NumPy broadcasting when shapes differ and are broadcast-compatible;
+    falls back to flat same-size semantics (taking a.shape) when shapes are
+    not broadcast-compatible but a.size == b.size."""
+    if a.shape == b.shape:
+        return a.shape, False
+    try:
+        out_shape = np.broadcast_shapes(a.shape, b.shape)
+        return out_shape, True
+    except ValueError:
+        if a.size == b.size:
+            return a.shape, False
+        raise ValueError(
+            f"Buffer shapes {a.shape} and {b.shape} cannot be broadcast together "
+            f"(and flat sizes {a.size} != {b.size})"
+        ) from None
+
+
 def list_devices() -> list[str]:
     """Names of all Metal-capable GPUs on this machine, in the order
     Device(index=...) expects. On most Macs (a single integrated GPU) this
@@ -369,8 +462,9 @@ class Device:
         Buffer.to_storage())."""
         storage = StorageMode(storage)
         if isinstance(data, np.ndarray):
+            orig_shape = data.shape  # preserve 0-d shape () (ascontiguousarray promotes () -> (1,))
             arr = np.ascontiguousarray(data)
-            buf = self.empty(arr.shape, arr.dtype)  # always Shared -- see docstring above
+            buf = self.empty(orig_shape, arr.dtype)  # always Shared -- see docstring above
             buf.contents[:] = arr.reshape(-1)  # buf.contents is always flat
             return buf.to_storage(storage)
         size = int(data)
@@ -613,14 +707,22 @@ class Device:
             and src_level is None and dst_level is None
         )
         if is_whole:
-            if src.mtl_ptr == dst.mtl_ptr:
-                raise ValueError(
-                    "Overlapping copy within the same texture has undefined behavior in Metal"
-                )
             if dst.shape != src.shape:
                 raise ValueError(
                     f"Destination shape {dst.shape} doesn't match source shape {src.shape}"
                 )
+            if src._root_mtl_ptr == dst._root_mtl_ptr:
+                n_copied = (
+                    src.mipmap_level_count
+                    if src.mipmap_level_count == dst.mipmap_level_count
+                    else 1
+                )
+                s_lo, s_hi = src._base_mip_level, src._base_mip_level + n_copied
+                d_lo, d_hi = dst._base_mip_level, dst._base_mip_level + n_copied
+                if s_lo < d_hi and d_lo < s_hi:
+                    raise ValueError(
+                        "Overlapping copy within the same texture has undefined behavior in Metal"
+                    )
             if src.mipmap_level_count == dst.mipmap_level_count:
                 self._dev.copy_texture(src._tex, dst._tex, wait)
                 return
@@ -644,7 +746,11 @@ class Device:
         d_lvl, d_orig, _ = _resolve_texture_region(
             dst, d_lvl_in, dst_origin, resolved_sp_size, "destination"
         )
-        if src.mtl_ptr == dst.mtl_ptr and s_lvl == d_lvl and _boxes_overlap(s_orig, d_orig, mtl_sz):
+        if (
+            src._root_mtl_ptr == dst._root_mtl_ptr
+            and (src._base_mip_level + s_lvl) == (dst._base_mip_level + d_lvl)
+            and _boxes_overlap(s_orig, d_orig, mtl_sz)
+        ):
             raise ValueError(
                 "Overlapping copy within the same texture and mip level has undefined behavior in Metal"
             )
@@ -1003,77 +1109,89 @@ class Device:
         return CaptureScope(raw, self)
 
     def _binary_op(self, name: str, shader_fn, a: Buffer, b: Buffer, out: Buffer | None = None) -> Buffer:
-        if a._device is not b._device:
+        if a._device is not b._device or a._device is not self:
             raise ValueError(
                 "Buffers belong to different Device instances -- Metal does not "
                 "allow sharing resources across MTLDevice objects"
             )
-        # Checked by .size, not .shape: a Metal buffer has no shape of its
-        # own (it's just bytes) -- .shape is Python-side metadata, and two
-        # equal-size buffers with different declared shapes are still
-        # perfectly valid operands.
-        if a.size != b.size:
-            raise ValueError(f"Buffer size mismatch: {a.size} != {b.size}")
         if a.dtype != b.dtype:
             raise TypeError(f"Buffer dtype mismatch: {a.dtype} != {b.dtype}")
-        metal_type = utils.to_metal(a.dtype)
-        pipeline   = self.compile(shader_fn(metal_type), name)
-        if out is None:
+        out_shape, broadcast = _resolve_binary_shapes(a, b)
+        if out is not None:
+            _validate_out_buffer(out, out_shape, a.dtype, self)
+        else:
             # Matches a's storage, not the default -- an op on Private
             # operands should produce a Private result, not silently
             # downgrade to Shared (see Buffer.to_storage()/StorageMode).
-            out = self.empty(a.shape, a.dtype, storage=a.storage)
-        # Safe to alias out with a/b: each GPU thread reads then writes only
-        # its own index, so an in-place dispatch (out is a or b) has no
-        # cross-thread data hazard.
-        pipeline.run([a, b, out], a.size)
+            out = self.empty(out_shape, a.dtype, storage=a.storage)
+        metal_type = utils.to_metal(a.dtype)
+        # Safe to alias out with a/b when shapes match (or same-size flat):
+        # each GPU thread reads then writes only its own index, so an in-place
+        # dispatch (out is a or b) has no cross-thread data hazard.
+        if not broadcast:
+            pipeline = self.compile(shader_fn(metal_type), name)
+            pipeline.run([a, b, out], out.size)
+        else:
+            b_name, b_shader_fn = _BROADCAST_BINARY_KERNELS[name]
+            pipeline = self.compile(b_shader_fn(metal_type), b_name)
+            meta_buf = self.buffer(_pack_broadcast_meta(out_shape, a.shape, b.shape))
+            pipeline.run([a, b, out, meta_buf], out.size)
         return out
 
     def _scalar_op(self, name: str, shader_fn, a: Buffer, scalar, out: Buffer | None = None) -> Buffer:
+        if a._device is not self:
+            raise ValueError(
+                "Buffer belongs to a different Device instance -- Metal does not "
+                "allow sharing resources across MTLDevice objects"
+            )
+        _check_scalar_operand(scalar)
+        if out is not None:
+            _validate_out_buffer(out, a.shape, a.dtype, self)
+        else:
+            out = self.empty(a.shape, a.dtype, storage=a.storage)
         metal_type = utils.to_metal(a.dtype)
         pipeline   = self.compile(shader_fn(metal_type), name)
-        # Always Shared regardless of a's storage: this needs a plain CPU
-        # write (.contents[:] = ...) to stage the scalar value, which only
-        # Shared storage supports -- see Device.buffer()'s ndarray path.
-        # Mixing a Shared operand with a non-Shared a/out in one dispatch is
-        # ordinary, fully-supported Metal usage (hazard tracking is
-        # per-resource, not storage-mode-dependent).
+        # Always Shared regardless of a's storage: staging needs a plain CPU
+        # write (.contents[:] = ...), which only Shared storage supports.
         scalar_buf = self.buffer(np.array([scalar], dtype=a.dtype))
-        if out is None:
-            out = self.empty(a.shape, a.dtype, storage=a.storage)
         pipeline.run([a, scalar_buf, out], a.size)
         return out
 
     def _negate_op(self, a: Buffer) -> Buffer:
+        out        = self.empty(a.shape, a.dtype, storage=a.storage)
         metal_type = utils.to_metal(a.dtype)
         pipeline   = self.compile(shader.negate_kernel(metal_type), "negate")
-        out        = self.empty(a.shape, a.dtype, storage=a.storage)
         pipeline.run([a, out], a.size)
         return out
 
     def _compare_op(self, name: str, shader_fn, a: Buffer, b: Buffer) -> Buffer:
-        if a._device is not b._device:
+        if a._device is not b._device or a._device is not self:
             raise ValueError(
                 "Buffers belong to different Device instances -- Metal does not "
                 "allow sharing resources across MTLDevice objects"
             )
-        if a.size != b.size:
-            raise ValueError(f"Buffer size mismatch: {a.size} != {b.size}")
         if a.dtype != b.dtype:
             raise TypeError(f"Buffer dtype mismatch: {a.dtype} != {b.dtype}")
+        out_shape, broadcast = _resolve_binary_shapes(a, b)
+        out = self.empty(out_shape, np.bool_, storage=a.storage)
         metal_type = utils.to_metal(a.dtype)
-        pipeline   = self.compile(shader_fn(metal_type), name)
-        out        = self.empty(a.shape, np.bool_, storage=a.storage)
-        pipeline.run([a, b, out], a.size)
+        if not broadcast:
+            pipeline = self.compile(shader_fn(metal_type), name)
+            pipeline.run([a, b, out], out.size)
+        else:
+            b_name, b_shader_fn = _BROADCAST_COMPARE_KERNELS[name]
+            pipeline = self.compile(b_shader_fn(metal_type), b_name)
+            meta_buf = self.buffer(_pack_broadcast_meta(out_shape, a.shape, b.shape))
+            pipeline.run([a, b, out, meta_buf], out.size)
         return out
 
     def _compare_scalar_op(self, name: str, shader_fn, a: Buffer, scalar) -> Buffer:
+        _check_scalar_operand(scalar)
+        out        = self.empty(a.shape, np.bool_, storage=a.storage)
         metal_type = utils.to_metal(a.dtype)
         pipeline   = self.compile(shader_fn(metal_type), name)
-        # See _scalar_op's comment -- scalar_buf must stay Shared regardless
-        # of a's storage.
+        # Always Shared regardless of a's storage (see _scalar_op).
         scalar_buf = self.buffer(np.array([scalar], dtype=a.dtype))
-        out        = self.empty(a.shape, np.bool_, storage=a.storage)
         pipeline.run([a, scalar_buf, out], a.size)
         return out
 
