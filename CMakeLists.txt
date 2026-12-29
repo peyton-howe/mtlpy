@@ -61,6 +61,8 @@ target_link_libraries(_mtlpy PRIVATE
 # Objective-C++ translation units that talk directly to ObjC frameworks
 # (CAMetalLayer/NSView in surface.mm, MetalPerformanceShaders in csrc/mps/*.mm)
 # use ARC instead of metal-cpp's manual retain/release.
+# -Werror=unguarded-availability-new catches any accidental macOS 15/26-only
+# framework calls when building on newer Xcode SDKs with deployment target 14.0.
 set_source_files_properties(
     csrc/surface.mm
     csrc/mps/kernels.mm
@@ -68,7 +70,7 @@ set_source_files_properties(
     csrc/mps/histogram.mm
     csrc/mps/guided_filter.mm
     csrc/mps/matrix.mm
-    PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Werror=unguarded-availability-new"
 )
 
 install(TARGETS _mtlpy LIBRARY DESTINATION mtlpy)
