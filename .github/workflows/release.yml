@@ -2,8 +2,9 @@ name: Release
 
 # Runs on every push to main (i.e. every merged PR). If pyproject.toml's
 # [project].version was bumped and isn't already tagged: tags it, creates a
-# GitHub Release, builds the sdist + a wheel per supported Python version,
-# and publishes all of it to PyPI -- all in one workflow run.
+# GitHub Release, builds the sdist + wheels (cp310, cp311, and one cp312-abi3
+# wheel covering Python 3.12+) on a single macOS runner, and publishes all of
+# it to PyPI -- all in one workflow run.
 #
 # Deliberately one workflow, not tag-then-trigger-a-second-workflow: GitHub
 # doesn't let events caused by the default GITHUB_TOKEN (e.g. a release
@@ -19,14 +20,12 @@ permissions:
   contents: write
 
 env:
-  # Wheels only need building on the OLDEST macOS we support (14): the
-  # resulting binary installs and runs on every later macOS too, since
-  # macOS is backward- (not forward-) compatible. Building on the floor
-  # OS also means its older SDK can't let us accidentally call a
-  # macOS-15/26-only Metal API while still claiming macOS 14 support --
-  # see CMakeLists.txt for the matching CMAKE_OSX_DEPLOYMENT_TARGET.
-  # scikit-build-core reads this env var (not the CMake cache variable)
-  # to decide the wheel's platform tag.
+  # Wheels target macOS 14.0+ (backward-compatible across every later macOS)
+  # even when built on macos-latest's newer SDK. CMakeLists.txt sets the
+  # matching CMAKE_OSX_DEPLOYMENT_TARGET and enables
+  # -Werror=unguarded-availability-new on ObjC++ files so macOS 15/26-only
+  # APIs can't slip in while claiming macOS 14 support. scikit-build-core
+  # reads this env var (not the CMake cache variable) for the wheel tag.
   MACOSX_DEPLOYMENT_TARGET: "14.0"
 
 jobs:
@@ -72,7 +71,7 @@ jobs:
   build-sdist:
     needs: tag-release
     if: needs.tag-release.outputs.released == 'true'
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
         with:
@@ -96,28 +95,42 @@ jobs:
   build-wheels:
     needs: tag-release
     if: needs.tag-release.outputs.released == 'true'
-    runs-on: macos-15
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
         with:
           submodules: recursive
           ref: ${{ needs.tag-release.outputs.tag }}
 
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@v6
 
-      - name: Build wheel
+      - name: Install Python versions
+        run: uv python install 3.10 3.11 3.12 3.13 3.14
+
+      - name: Build wheels (3.10, 3.11, and 3.12+ abi3)
         run: |
-          pip install build
-          python -m build --wheel
+          for py in 3.10 3.11 3.12; do
+            uv build --wheel --python "$py"
+          done
+          ls -la dist/
+          ls dist/*-cp310-cp310-macosx_14_0_arm64.whl
+          ls dist/*-cp311-cp311-macosx_14_0_arm64.whl
+          ls dist/*-cp312-abi3-macosx_14_0_arm64.whl
+
+      - name: Smoke-test wheels across Python 3.10-3.14
+        run: |
+          uv run --python 3.10 --no-project --with dist/*-cp310-*.whl \
+            python -c "import mtlpy, mtlpy._mtlpy as e; print('3.10:', mtlpy.__version__, e.__file__)"
+          uv run --python 3.11 --no-project --with dist/*-cp311-*.whl \
+            python -c "import mtlpy, mtlpy._mtlpy as e; print('3.11:', mtlpy.__version__, e.__file__)"
+          for py in 3.12 3.13 3.14; do
+            uv run --python "$py" --no-project --with dist/*-cp312-abi3-*.whl \
+              python -c "import mtlpy, mtlpy._mtlpy as e; assert e.__file__.endswith('.abi3.so'); print('$py:', mtlpy.__version__, e.__file__)"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-wheel-cp${{ matrix.python-version }}
+          name: dist-wheels
           path: dist/*.whl
 
   publish:

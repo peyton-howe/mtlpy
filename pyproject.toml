@@ -38,4 +38,9 @@ dev = ["pytest>=7.0"]
 
 [tool.scikit-build]
 wheel.packages = ["src/mtlpy"]
+# Emit cp312-abi3 wheels on CPython >= 3.12 (matching STABLE_ABI in CMakeLists.txt);
+# scikit-build-core automatically ignores py-api on Python 3.10/3.11 and emits
+# normal cp310/cp311 wheels there.
+wheel.py-api = "cp312"
+cmake.version = ">=3.26"
 cmake.build-type = "Release"
