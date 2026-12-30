@@ -363,7 +363,10 @@ NB_MODULE(_mtlpy, m) {
             if (!obj)
                 throw nb::python_error();
             nb::bytes result = nb::steal<nb::bytes>(obj);
-            t.download(PyBytes_AS_STRING(obj), bytes_per_row, bytes_per_image);
+            char* buf = PyBytes_AsString(obj);
+            if (!buf)
+                throw nb::python_error();
+            t.download(buf, bytes_per_row, bytes_per_image);
             return result;
         }, nb::arg("nbytes"), nb::arg("bytes_per_row"), nb::arg("bytes_per_image"))
         .def_prop_ro("width",              &Texture::width)

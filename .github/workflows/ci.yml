@@ -9,14 +9,20 @@ on:
   push:
     branches: [main]
 
+# Cancel superseded PR runs immediately so rapid pushes don't pile up
+# against GitHub's concurrent macOS runner limit.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
-  # Matches publish.yml, so the packaging smoke test below produces the
+  # Matches release.yml, so the packaging smoke test below produces the
   # same wheel tag (macosx_14_0_arm64) the real release build would.
   MACOSX_DEPLOYMENT_TARGET: "14.0"
 
 jobs:
   test:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
         with:
@@ -37,7 +43,25 @@ jobs:
       - name: Run test suite
         run: pytest tests/ -v
 
-      - name: Build sdist + wheel (packaging smoke test)
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Build sdist + wheels (3.10, 3.11, and 3.12+ abi3) and smoke-test
         run: |
-          pip install build
-          python -m build
+          uv python install 3.10 3.11 3.12 3.13 3.14
+          uv build --sdist
+          for py in 3.10 3.11 3.12; do
+            uv build --wheel --python "$py"
+          done
+          ls -la dist/
+          ls dist/*-cp310-cp310-macosx_14_0_arm64.whl
+          ls dist/*-cp311-cp311-macosx_14_0_arm64.whl
+          ls dist/*-cp312-abi3-macosx_14_0_arm64.whl
+
+          uv run --python 3.10 --no-project --with dist/*-cp310-*.whl \
+            python -c "import mtlpy, mtlpy._mtlpy as e; print('3.10:', mtlpy.__version__, e.__file__)"
+          uv run --python 3.11 --no-project --with dist/*-cp311-*.whl \
+            python -c "import mtlpy, mtlpy._mtlpy as e; print('3.11:', mtlpy.__version__, e.__file__)"
+          for py in 3.12 3.13 3.14; do
+            uv run --python "$py" --no-project --with dist/*-cp312-abi3-*.whl \
+              python -c "import mtlpy, mtlpy._mtlpy as e; assert e.__file__.endswith('.abi3.so'); print('$py:', mtlpy.__version__, e.__file__)"
+          done
