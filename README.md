@@ -71,6 +71,7 @@ src/mtlpy/          Python package (src layout, for PyPI)
   binary_archive.py     BinaryArchive: explicit user-managed pipeline archive
   capture.py             Capture, CaptureScope: GPU frame capture
   operators.py          add/sub/mul/div, sqrt/cos/sin/tan/exp/log, clip, where, axis-aware reductions & argmax/argmin
+  fft.py                fft/rfft/irfft and their 2-D/N-D variants
   shader.py             Generates Metal Shading Language source per dtype/texture type
   utils.py              NumPy dtype <-> Metal type/pixel format mapping
 tests/               pytest suite
@@ -184,6 +185,9 @@ modes.
   RNG (`matmul`, `matvec`, `lu_solve`, `cholesky_solve`, `triangular_solve`,
   `top_k`, `random`) -- see
   [MetalPerformanceShaders (`Device.mps`)](#metalperformanceshaders-devicemps)
+  below.
+- **FFTs (`mtlpy.fft`)**: `numpy.fft`-style complex and real transforms on
+  `Buffer`s, over any axes and not just power-of-two lengths -- see [FFT (`mtlpy.fft`)](#fft-mtlpyfft)
   below.
 - **Multi-GPU support**: `mtlpy.list_devices()` lists every Metal-capable GPU
   on the machine; `mtlpy.Device(index=...)` selects one (the default targets
@@ -916,6 +920,40 @@ queue, releases the GIL during `run()`, and participates in
 `Device.synchronize()` and async `mtlpy.GPUError` reporting when called with
 `wait=False`.
 
+## FFT (`mtlpy.fft`)
+
+`mtlpy.fft` follows `numpy.fft`: `fft`, `ifft`, `rfft`, `irfft` and their
+`2`/`n` variants take the same `n`/`s`, `axis`/`axes` and `norm` arguments and
+return the same shapes, in single precision (`complex64`/`float32`).
+
+```python
+import numpy as np
+from mtlpy import Device, fft
+
+device = Device()
+image = device.buffer(np.random.rand(1080, 1920).astype(np.float32))
+
+spectrum = fft.rfft2(image)                        # complex64, (1080, 961)
+restored = fft.irfft2(spectrum, s=image.shape)     # float32, (1080, 1920)
+
+# Hot loop: reuse the output, and batch both transforms into one submission.
+with device.command_buffer() as cb:
+    fft.rfft2(image, out=spectrum, cb=cb)
+    fft.irfft2(spectrum, s=image.shape, out=restored, cb=cb)
+```
+
+- Lengths whose prime factors are all <= 13 are fastest. Others go through
+  Bluestein's algorithm, which costs a few times more, and can be at most
+  2^23 (about 8.4 million) long.
+- Real input can be any real dtype, including `uint8` images. Prefer `rfft*`
+  for it: half the output and less work.
+- `out=` avoids allocating the result, which matters for large arrays. A
+  complex transform that keeps its shape can write over its own input.
+- The first call for a given shape compiles kernels and builds twiddle tables;
+  each `Device` keeps its 32 most recently used plans.
+- Arithmetic operators don't support `complex64` Buffers yet. Multiply spectra
+  in a custom kernel, where they are `float2`.
+
 ## Binary archives
 
 Every `Device` already compiles-once-and-reuses identical (source, function
@@ -1043,6 +1081,9 @@ pytest tests/
 - `test_mps.py` — `Device.mps` image kernels (blur, edge, morphology,
   threshold, custom convolution, bilinear/Lanczos scaling, histograms),
   validation, cross-device checks, lifecycle, and async `GPUError` integration.
+- `test_fft.py` — every `mtlpy.fft` function against `numpy.fft`: lengths
+  covering each algorithm, axes, cropping/padding, normalization, dtypes,
+  in-place and batched use, and plan-cache lifetime.
 - `test_stability.py` — repeated-dispatch and object-lifetime stress tests
   (regression coverage for the Metal object-ownership rules in `csrc/`),
   plus multi-threaded dispatch/compilation tests (`Pipeline.run` releases

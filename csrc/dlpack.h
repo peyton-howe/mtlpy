@@ -33,9 +33,9 @@ typedef struct {
 } DLDevice;
 
 // DLDataType.code values (DLDataTypeCode), matching upstream's full set --
-// mtlpy only ever produces kDLInt/kDLUInt/kDLFloat/kDLBool in practice (see
-// utils.to_dlpack_dtype), kDLBfloat/kDLComplex are here for ABI completeness
-// only and are currently unreachable from this codebase.
+// mtlpy only ever produces kDLInt/kDLUInt/kDLFloat/kDLComplex/kDLBool in
+// practice (see utils.to_dlpack_dtype), kDLBfloat is here for ABI completeness
+// only and is currently unreachable from this codebase.
 typedef enum {
     kDLInt     = 0U,
     kDLUInt    = 1U,

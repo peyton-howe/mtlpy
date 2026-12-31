@@ -28,14 +28,14 @@ from .sync import Event, Fence, Queue, SharedEvent, SharedEventHandle
 from .texture import Sampler, Texture
 from .utils import StorageMode
 from .surface import Frame, Surface
-from . import operators
+from . import fft, operators
 
 # Read from the installed package's own metadata (which scikit-build-core
 # generates from pyproject.toml's [project].version at build time) instead
 # of a hardcoded string.
 __version__ = _version("mtlpy")
 __all__ = [
-    "Device", "Buffer", "Heap", "Texture", "Sampler", "StorageMode", "operators",
+    "Device", "Buffer", "Heap", "Texture", "Sampler", "StorageMode", "operators", "fft",
     "list_devices", "Event", "SharedEvent", "SharedEventHandle", "Fence", "Queue",
     "BinaryArchive", "Capture", "CaptureScope", "Surface", "Frame", "GPUError",
     "MPS", "MPSImageOp", "MPSHistogram", "MPSHistogramEqualization", "MPSGuidedFilter",

@@ -376,6 +376,8 @@ class Device:
         # shrunk: bounded by the largest single Texture.upload()/.download()
         # this Device has ever done, not by how many have happened.
         self._staging_heap: Heap | None = None
+        # mtlpy.fft plans: compiled kernels plus twiddle tables.
+        self._fft_plans = utils.LRUCache(32)
 
     @property
     def mtl_ptr(self) -> int:

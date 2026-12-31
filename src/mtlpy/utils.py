@@ -1,5 +1,7 @@
+from collections import OrderedDict
 import enum
 import operator
+import threading
 from typing import NamedTuple
 import numpy as np
 
@@ -12,6 +14,30 @@ def as_int(val, name: str) -> int:
         return operator.index(val)
     except TypeError:
         raise TypeError(f"{name} must be an int, got {type(val).__name__}") from None
+
+
+class LRUCache:
+    """Thread-safe mapping that evicts its least recently used entry."""
+
+    def __init__(self, maxsize: int):
+        self._maxsize = maxsize
+        self._items: OrderedDict = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key, build):
+        """The value for key, calling build() to create it if missing. Two
+        threads missing at once may both build; the last one is kept."""
+        with self._lock:
+            if key in self._items:
+                self._items.move_to_end(key)
+                return self._items[key]
+        value = build()
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            while len(self._items) > self._maxsize:
+                self._items.popitem(last=False)
+        return value
 
 
 # MTL::TextureUsage* raw values (Metal/MTLTexture.hpp) --
@@ -91,6 +117,8 @@ def to_numpy(hint) -> np.dtype:
         # GPU, so there's no kernel we could ever compile for float64 --
         # downcast at the boundary instead of failing at shader-compile time.
         return np.dtype(np.float32)
+    if dt == np.complex128:
+        return np.dtype(np.complex64)
     return dt
 
 
@@ -277,8 +305,8 @@ def msl_storage_type(dtype) -> str:
 
 
 # (numpy dtype, DLPack DLDataTypeCode, bits) -- codes from dlpack.h (see
-# csrc/dlpack.h): 0=kDLInt, 1=kDLUInt, 2=kDLFloat, 6=kDLBool. Covers every
-# dtype _TABLE above supports -- NOT necessarily every dtype a Buffer can
+# csrc/dlpack.h): 0=kDLInt, 1=kDLUInt, 2=kDLFloat, 5=kDLComplex, 6=kDLBool.
+# Covers every dtype _TABLE above supports, plus complex64 (see mtlpy.fft) -- NOT necessarily every dtype a Buffer can
 # hold, since Device.buffer()/empty() pass any numpy dtype through to_numpy()
 # unvalidated (only float64 is special-cased). to_dlpack_dtype below raises a
 # clear TypeError for anything outside this table rather than assuming it's
@@ -293,6 +321,7 @@ _DLPACK_CODE = {
     np.dtype(np.int64):   (0, 64),
     np.dtype(np.uint64):  (1, 64),
     np.dtype(np.bool_):   (6, 8),
+    np.dtype(np.complex64): (5, 64),
 }
 
 
