@@ -115,3 +115,12 @@ def test_astype_preserves_shape(device):
     a = device.buffer(np.arange(6, dtype=np.int32).reshape(2, 3))
     b = a.astype(np.float32)
     assert b.shape == (2, 3)
+
+
+def test_shape_size_does_not_wrap(device):
+    from mtlpy import utils
+
+    shape = (3, 6148914691236517206)        # 2**64 + 2 elements
+    assert utils.shape_size(shape) == 2 ** 64 + 2
+    with pytest.raises((TypeError, RuntimeError)):
+        device.empty(shape, np.float32)

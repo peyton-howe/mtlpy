@@ -1,11 +1,46 @@
-def _binary(name: str, op: str, t: str) -> str:
+# complex64 in kernels. A struct rather than float2, whose own * and / are
+# componentwise; the implicit constructor lets real operands mix in.
+_COMPLEX = """
+struct cfloat {
+    float2 v;
+    cfloat() = default;
+    cfloat(float2 v) : v(v) {}
+    cfloat(float re) : v(re, 0.0f) {}
+};
+inline cfloat operator-(cfloat a) { return cfloat(-a.v); }
+inline cfloat operator+(cfloat a, cfloat b) { return cfloat(a.v + b.v); }
+inline cfloat operator-(cfloat a, cfloat b) { return cfloat(a.v - b.v); }
+inline cfloat operator*(cfloat a, cfloat b) {
+    return cfloat(float2(a.v.x * b.v.x - a.v.y * b.v.y, a.v.x * b.v.y + a.v.y * b.v.x));
+}
+// Smith's method: |b|^2 would overflow or underflow float for moderate b.
+inline cfloat operator/(cfloat a, cfloat b) {
+    if (abs(b.v.x) >= abs(b.v.y)) {
+        const float r = b.v.y / b.v.x, d = b.v.x + b.v.y * r;
+        return cfloat(float2(a.v.x + a.v.y * r, a.v.y - a.v.x * r) / d);
+    }
+    const float r = b.v.x / b.v.y, d = b.v.x * r + b.v.y;
+    return cfloat(float2(a.v.x * r + a.v.y, a.v.y * r - a.v.x) / d);
+}
+inline bool operator==(cfloat a, cfloat b) { return all(a.v == b.v); }
+inline bool operator!=(cfloat a, cfloat b) { return any(a.v != b.v); }
+"""
+
+
+def _complex_helper(*types: str) -> str:
+    return _COMPLEX if "cfloat" in types else ""
+
+
+def _binary(name: str, op: str, t: str, tb: str | None = None,
+            tc: str | None = None) -> str:
+    tb, tc = tb or t, tc or t
     return f"""
 #include <metal_stdlib>
 using namespace metal;
-kernel void {name}(
+{_complex_helper(t, tb)}kernel void {name}(
     device const {t} *a [[buffer(0)]],
-    device const {t} *b [[buffer(1)]],
-    device       {t} *c [[buffer(2)]],
+    device const {tb} *b [[buffer(1)]],
+    device       {tc} *c [[buffer(2)]],
     uint id [[thread_position_in_grid]])
 {{
     c[id] = a[id] {op} b[id];
@@ -27,15 +62,17 @@ kernel void {name}(
 """
 
 
-def _scalar(name: str, op: str, t: str, reflected: bool = False) -> str:
+def _scalar(name: str, op: str, t: str, tb: str | None = None,
+            tc: str | None = None, *, reflected: bool = False) -> str:
+    tb, tc = tb or t, tc or t
     lhs, rhs = ("scalar", "a[id]") if reflected else ("a[id]", "scalar")
     return f"""
 #include <metal_stdlib>
 using namespace metal;
-kernel void {name}(
+{_complex_helper(t, tb)}kernel void {name}(
     device const {t} *a [[buffer(0)]],
-    constant     {t} &scalar [[buffer(1)]],
-    device       {t} *c [[buffer(2)]],
+    constant     {tb} &scalar [[buffer(1)]],
+    device       {tc} *c [[buffer(2)]],
     uint id [[thread_position_in_grid]])
 {{
     c[id] = {lhs} {op} {rhs};
@@ -43,13 +80,14 @@ kernel void {name}(
 """
 
 
-def _compare(name: str, op: str, t: str) -> str:
+def _compare(name: str, op: str, t: str, tb: str | None = None) -> str:
+    tb = tb or t
     return f"""
 #include <metal_stdlib>
 using namespace metal;
-kernel void {name}(
+{_complex_helper(t, tb)}kernel void {name}(
     device const {t}  *a [[buffer(0)]],
-    device const {t}  *b [[buffer(1)]],
+    device const {tb}  *b [[buffer(1)]],
     device       bool *c [[buffer(2)]],
     uint id [[thread_position_in_grid]])
 {{
@@ -58,13 +96,14 @@ kernel void {name}(
 """
 
 
-def _compare_scalar(name: str, op: str, t: str) -> str:
+def _compare_scalar(name: str, op: str, t: str, tb: str | None = None) -> str:
+    tb = tb or t
     return f"""
 #include <metal_stdlib>
 using namespace metal;
-kernel void {name}(
+{_complex_helper(t, tb)}kernel void {name}(
     device const {t}  *a [[buffer(0)]],
-    constant     {t}  &scalar [[buffer(1)]],
+    constant     {tb}  &scalar [[buffer(1)]],
     device       bool *c [[buffer(2)]],
     uint id [[thread_position_in_grid]])
 {{
@@ -73,11 +112,25 @@ kernel void {name}(
 """
 
 
+def _map(name: str, body: str, t: str, out_t: str) -> str:
+    return f"""
+#include <metal_stdlib>
+using namespace metal;
+{_complex_helper(t)}kernel void {name}(
+    device const {t} *a [[buffer(0)]],
+    device       {out_t} *b [[buffer(1)]],
+    uint id [[thread_position_in_grid]])
+{{
+    {body}
+}}
+"""
+
+
 def _negate(t: str) -> str:
     return f"""
 #include <metal_stdlib>
 using namespace metal;
-kernel void negate(
+{_complex_helper(t)}kernel void negate(
     device const {t} *a [[buffer(0)]],
     device       {t} *b [[buffer(1)]],
     uint id [[thread_position_in_grid]])
@@ -91,7 +144,7 @@ def _cast(src_t: str, dst_t: str) -> str:
     return f"""
 #include <metal_stdlib>
 using namespace metal;
-kernel void cast(
+{_complex_helper(src_t, dst_t)}kernel void cast(
     device const {src_t} *a [[buffer(0)]],
     device       {dst_t} *b [[buffer(1)]],
     uint id [[thread_position_in_grid]])
@@ -101,14 +154,16 @@ kernel void cast(
 """
 
 
-def _binary_broadcast(name: str, op: str, t: str) -> str:
+def _binary_broadcast(name: str, op: str, t: str, tb: str | None = None,
+                      tc: str | None = None) -> str:
+    tb, tc = tb or t, tc or t
     return f"""
 #include <metal_stdlib>
 using namespace metal;
-kernel void {name}(
+{_complex_helper(t, tb)}kernel void {name}(
     device const {t}    *a    [[buffer(0)]],
-    device const {t}    *b    [[buffer(1)]],
-    device       {t}    *c    [[buffer(2)]],
+    device const {tb}    *b    [[buffer(1)]],
+    device       {tc}    *c    [[buffer(2)]],
     device const ulong  *meta [[buffer(3)]],
     uint id [[thread_position_in_grid]])
 {{
@@ -129,13 +184,14 @@ kernel void {name}(
 """
 
 
-def _compare_broadcast(name: str, op: str, t: str) -> str:
+def _compare_broadcast(name: str, op: str, t: str, tb: str | None = None) -> str:
+    tb = tb or t
     return f"""
 #include <metal_stdlib>
 using namespace metal;
-kernel void {name}(
+{_complex_helper(t, tb)}kernel void {name}(
     device const {t}    *a    [[buffer(0)]],
-    device const {t}    *b    [[buffer(1)]],
+    device const {tb}    *b    [[buffer(1)]],
     device       bool   *c    [[buffer(2)]],
     device const ulong  *meta [[buffer(3)]],
     uint id [[thread_position_in_grid]])
@@ -700,14 +756,14 @@ using namespace metal;
 """
 
 
-def add_kernel(t: str) -> str:  return _binary("add",  "+",    t)
-def sub_kernel(t: str) -> str:  return _binary("sub",  "-",    t)
-def mul_kernel(t: str) -> str:  return _binary("mul",  "*",    t)
-def div_kernel(t: str) -> str:  return _binary("div",  "/",    t)
-def add_broadcast_kernel(t: str) -> str: return _binary_broadcast("add_broadcast", "+", t)
-def sub_broadcast_kernel(t: str) -> str: return _binary_broadcast("sub_broadcast", "-", t)
-def mul_broadcast_kernel(t: str) -> str: return _binary_broadcast("mul_broadcast", "*", t)
-def div_broadcast_kernel(t: str) -> str: return _binary_broadcast("div_broadcast", "/", t)
+def add_kernel(*t: str) -> str:  return _binary("add",  "+", *t)
+def sub_kernel(*t: str) -> str:  return _binary("sub",  "-", *t)
+def mul_kernel(*t: str) -> str:  return _binary("mul",  "*", *t)
+def div_kernel(*t: str) -> str:  return _binary("div",  "/", *t)
+def add_broadcast_kernel(*t: str) -> str: return _binary_broadcast("add_broadcast", "+", *t)
+def sub_broadcast_kernel(*t: str) -> str: return _binary_broadcast("sub_broadcast", "-", *t)
+def mul_broadcast_kernel(*t: str) -> str: return _binary_broadcast("mul_broadcast", "*", *t)
+def div_broadcast_kernel(*t: str) -> str: return _binary_broadcast("div_broadcast", "/", *t)
 def sqrt_kernel(t: str) -> str: return _unary("sqrt_op", "sqrt", t)
 def cos_kernel(t: str) -> str:  return _unary("cos_op",  "cos",  t)
 def sin_kernel(t: str) -> str:  return _unary("sin_op",  "sin",  t)
@@ -716,33 +772,54 @@ def exp_kernel(t: str) -> str:  return _unary("exp_op",  "exp",  t)
 def log_kernel(t: str) -> str:  return _unary("log_op",  "log",  t)
 def cast_kernel(src: str, dst: str) -> str: return _cast(src, dst)
 
-def add_scalar_kernel(t: str) -> str:  return _scalar("add_scalar",  "+", t)
-def sub_scalar_kernel(t: str) -> str:  return _scalar("sub_scalar",  "-", t)
-def rsub_scalar_kernel(t: str) -> str: return _scalar("rsub_scalar", "-", t, reflected=True)
-def mul_scalar_kernel(t: str) -> str:  return _scalar("mul_scalar",  "*", t)
-def div_scalar_kernel(t: str) -> str:  return _scalar("div_scalar",  "/", t)
-def rdiv_scalar_kernel(t: str) -> str: return _scalar("rdiv_scalar", "/", t, reflected=True)
+def add_scalar_kernel(*t: str) -> str:  return _scalar("add_scalar",  "+", *t)
+def sub_scalar_kernel(*t: str) -> str:  return _scalar("sub_scalar",  "-", *t)
+def rsub_scalar_kernel(*t: str) -> str: return _scalar("rsub_scalar", "-", *t, reflected=True)
+def mul_scalar_kernel(*t: str) -> str:  return _scalar("mul_scalar",  "*", *t)
+def div_scalar_kernel(*t: str) -> str:  return _scalar("div_scalar",  "/", *t)
+def rdiv_scalar_kernel(*t: str) -> str: return _scalar("rdiv_scalar", "/", *t, reflected=True)
+def abs_kernel(t: str, out_t: str) -> str:
+    if t == "cfloat":   # scaled so that squaring can't overflow or underflow
+        # infinity is tested by bit pattern, which fast-math can't optimize away
+        body = "const float2 v = abs(a[id].v); const float m = max(v.x, v.y);\n" \
+               "    if (any(as_type<uint2>(v) == 0x7F800000u)) b[id] = INFINITY;\n" \
+               "    else b[id] = m > 0.0f ? m * length(v / m) : m;"
+    elif t in ("float", "half"):
+        body = "b[id] = fabs(a[id]);"
+    else:
+        body = f"b[id] = {t}(a[id] < 0 ? -a[id] : a[id]);"
+    return _map("abs_op", body, t, out_t)
+
+
+def conj_kernel() -> str:
+    return _map("conj_op", "b[id] = cfloat(float2(a[id].v.x, -a[id].v.y));", "cfloat", "cfloat")
+
+
+def real_kernel() -> str: return _map("real_op", "b[id] = a[id].v.x;", "cfloat", "float")
+def imag_kernel() -> str: return _map("imag_op", "b[id] = a[id].v.y;", "cfloat", "float")
+
+
 def negate_kernel(t: str) -> str:      return _negate(t)
 
-def eq_kernel(t: str) -> str: return _compare("eq", "==", t)
-def ne_kernel(t: str) -> str: return _compare("ne", "!=", t)
-def lt_kernel(t: str) -> str: return _compare("lt", "<",  t)
-def le_kernel(t: str) -> str: return _compare("le", "<=", t)
-def gt_kernel(t: str) -> str: return _compare("gt", ">",  t)
-def ge_kernel(t: str) -> str: return _compare("ge", ">=", t)
-def eq_broadcast_kernel(t: str) -> str: return _compare_broadcast("eq_broadcast", "==", t)
-def ne_broadcast_kernel(t: str) -> str: return _compare_broadcast("ne_broadcast", "!=", t)
-def lt_broadcast_kernel(t: str) -> str: return _compare_broadcast("lt_broadcast", "<",  t)
-def le_broadcast_kernel(t: str) -> str: return _compare_broadcast("le_broadcast", "<=", t)
-def gt_broadcast_kernel(t: str) -> str: return _compare_broadcast("gt_broadcast", ">",  t)
-def ge_broadcast_kernel(t: str) -> str: return _compare_broadcast("ge_broadcast", ">=", t)
+def eq_kernel(*t: str) -> str: return _compare("eq", "==", *t)
+def ne_kernel(*t: str) -> str: return _compare("ne", "!=", *t)
+def lt_kernel(*t: str) -> str: return _compare("lt", "<", *t)
+def le_kernel(*t: str) -> str: return _compare("le", "<=", *t)
+def gt_kernel(*t: str) -> str: return _compare("gt", ">", *t)
+def ge_kernel(*t: str) -> str: return _compare("ge", ">=", *t)
+def eq_broadcast_kernel(*t: str) -> str: return _compare_broadcast("eq_broadcast", "==", *t)
+def ne_broadcast_kernel(*t: str) -> str: return _compare_broadcast("ne_broadcast", "!=", *t)
+def lt_broadcast_kernel(*t: str) -> str: return _compare_broadcast("lt_broadcast", "<", *t)
+def le_broadcast_kernel(*t: str) -> str: return _compare_broadcast("le_broadcast", "<=", *t)
+def gt_broadcast_kernel(*t: str) -> str: return _compare_broadcast("gt_broadcast", ">", *t)
+def ge_broadcast_kernel(*t: str) -> str: return _compare_broadcast("ge_broadcast", ">=", *t)
 
-def eq_scalar_kernel(t: str) -> str: return _compare_scalar("eq_scalar", "==", t)
-def ne_scalar_kernel(t: str) -> str: return _compare_scalar("ne_scalar", "!=", t)
-def lt_scalar_kernel(t: str) -> str: return _compare_scalar("lt_scalar", "<",  t)
-def le_scalar_kernel(t: str) -> str: return _compare_scalar("le_scalar", "<=", t)
-def gt_scalar_kernel(t: str) -> str: return _compare_scalar("gt_scalar", ">",  t)
-def ge_scalar_kernel(t: str) -> str: return _compare_scalar("ge_scalar", ">=", t)
+def eq_scalar_kernel(*t: str) -> str: return _compare_scalar("eq_scalar", "==", *t)
+def ne_scalar_kernel(*t: str) -> str: return _compare_scalar("ne_scalar", "!=", *t)
+def lt_scalar_kernel(*t: str) -> str: return _compare_scalar("lt_scalar", "<", *t)
+def le_scalar_kernel(*t: str) -> str: return _compare_scalar("le_scalar", "<=", *t)
+def gt_scalar_kernel(*t: str) -> str: return _compare_scalar("gt_scalar", ">", *t)
+def ge_scalar_kernel(*t: str) -> str: return _compare_scalar("ge_scalar", ">=", *t)
 
 
 def texture_to_buffer_kernel(dims: int, read_t: str, store_t: str, channels: int,

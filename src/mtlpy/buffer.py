@@ -234,8 +234,12 @@ class Buffer:
 
     def astype(self, dtype) -> Buffer:
         dst_dtype  = utils.to_numpy(dtype)
-        src_metal  = utils.to_metal(self.dtype)
-        dst_metal  = utils.to_metal(dst_dtype)
+        if self.dtype.kind == "c" and dst_dtype.kind != "c":
+            raise TypeError(
+                f"cannot cast {self.dtype} to {dst_dtype}; use operators.real(), "
+                "imag() or abs()")
+        src_metal  = utils.to_metal_arith(self.dtype)
+        dst_metal  = utils.to_metal_arith(dst_dtype)
         source     = shader.cast_kernel(src_metal, dst_metal)
         pipeline   = self._device.compile(source, "cast")
         out        = self._device.empty(self.shape, dst_dtype, storage=self.storage)
@@ -284,6 +288,10 @@ class Buffer:
 
     def __neg__(self) -> Buffer:
         return self._device._negate_op(self)
+
+    def __abs__(self) -> Buffer:
+        from . import operators
+        return operators.abs(self)
 
     def __iadd__(self, other) -> Buffer:
         if isinstance(other, Buffer):
