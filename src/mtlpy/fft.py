@@ -41,7 +41,7 @@ _F32 = np.dtype(np.float32)
 
 _MAX_DIRECT = 4096       # complex64 elements in 32 KB of threadgroup memory
 _TW_SPLIT = 4096         # four-step twiddles: W^m = lo[m % 4096] * hi[m // 4096]
-_MAX_ELEMENTS = 2 ** 32  # the kernels index with uint
+_MAX_ELEMENTS = 2 ** 32 - 1  # the kernels count and index with uint
 _PRIMES = (2, 3, 5, 7, 11, 13)
 
 # ---------------------------------------------------------------------------
@@ -371,7 +371,7 @@ def _roots(count: int, n: int, step: int = 1) -> np.ndarray:
 
 def _check_indexable(count: int) -> None:
     if count > _MAX_ELEMENTS:
-        raise ValueError(f"this FFT needs an array of {count} elements; the limit is 2**32")
+        raise ValueError(f"this FFT needs an array of {count} elements; the limit is 2**32 - 1")
 
 
 class _Step(NamedTuple):

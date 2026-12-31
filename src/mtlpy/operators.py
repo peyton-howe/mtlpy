@@ -64,6 +64,54 @@ def log(buf: Buffer, *, out: Buffer | None = None) -> Buffer:
     return _unary(buf, shader.log_kernel, "log_op", out=out)
 
 
+def _map(buf: Buffer, source: str, func_name: str, out_dtype, out: Buffer | None) -> Buffer:
+    device = buf._device
+    if out is not None:
+        _validate_out_buffer(out, buf.shape, out_dtype, device)
+    else:
+        out = device.empty(buf.shape, out_dtype, storage=buf.storage)
+    device.compile(source, func_name).run([buf, out], buf.size)
+    return out
+
+
+def _check_complex(buf: Buffer, name: str) -> None:
+    _check_buffer(buf)
+    if buf.dtype != np.complex64:
+        raise TypeError(f"{name}() needs a complex64 Buffer, got {buf.dtype}")
+
+
+def abs(buf: Buffer, *, out: Buffer | None = None) -> Buffer:
+    """Elementwise absolute value, also available as `abs(buf)`. For complex64
+    this is the magnitude, as float32. Pass `out=` to reuse an existing Buffer."""
+    _check_buffer(buf)
+    if buf.dtype == np.bool_:
+        raise TypeError("abs() does not support bool buffers")
+    out_dtype = np.dtype(np.float32) if buf.dtype.kind == "c" else buf.dtype
+    source = shader.abs_kernel(utils.to_metal_arith(buf.dtype), utils.to_metal(out_dtype))
+    return _map(buf, source, "abs_op", out_dtype, out)
+
+
+def conj(buf: Buffer, *, out: Buffer | None = None) -> Buffer:
+    """Elementwise complex conjugate. Pass `out=` to reuse an existing Buffer
+    (which may be `buf`)."""
+    _check_complex(buf, "conj")
+    return _map(buf, shader.conj_kernel(), "conj_op", np.complex64, out)
+
+
+def real(buf: Buffer, *, out: Buffer | None = None) -> Buffer:
+    """Real part of a complex64 Buffer, as a new float32 Buffer (a copy, not a
+    view). Pass `out=` to reuse an existing Buffer."""
+    _check_complex(buf, "real")
+    return _map(buf, shader.real_kernel(), "real_op", np.float32, out)
+
+
+def imag(buf: Buffer, *, out: Buffer | None = None) -> Buffer:
+    """Imaginary part of a complex64 Buffer, as a new float32 Buffer (a copy,
+    not a view). Pass `out=` to reuse an existing Buffer."""
+    _check_complex(buf, "imag")
+    return _map(buf, shader.imag_kernel(), "imag_op", np.float32, out)
+
+
 # ---------------------------------------------------------------------------
 # Functional broadcast-aware binary ops (with optional out=)
 # ---------------------------------------------------------------------------

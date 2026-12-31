@@ -1,5 +1,6 @@
 from collections import OrderedDict
 import enum
+import math
 import operator
 import threading
 from typing import NamedTuple
@@ -78,7 +79,7 @@ class StorageMode(enum.IntEnum):
 def shape_size(shape: tuple[int, ...]) -> int:
     """Flat element count for a shape tuple (empty tuple, i.e. a 0-d shape,
     is 1 element, matching NumPy's convention for scalars)."""
-    return int(np.prod(shape)) if shape else 1
+    return math.prod(int(d) for d in shape)  # not np.prod, which wraps at 2**63
 
 # (metal_type_string, numpy_dtype)
 _TABLE = [
@@ -103,6 +104,12 @@ def to_metal(dtype) -> str:
         return _NUMPY_TO_METAL[dt]
     except KeyError:
         raise TypeError(f"No Metal equivalent for dtype: {dt}")
+
+
+def to_metal_arith(dtype) -> str:
+    """to_metal() plus complex64, for the kernels that support it. Separate so
+    every other kernel keeps rejecting complex Buffers with a TypeError."""
+    return "cfloat" if np.dtype(dtype) == np.complex64 else to_metal(dtype)
 
 
 def to_numpy(hint) -> np.dtype:

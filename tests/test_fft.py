@@ -220,6 +220,8 @@ def test_size_limits(device):
     # Only planned, not run: the input alone would take 16 GB.
     with pytest.raises(ValueError, match="limit is 2"):
         fft._build_plan(device, "c2c", (497103, 4099), (4099,), (1,), "float2", 1.0, False)
+    with pytest.raises(ValueError, match="limit is 2"):
+        fft._build_plan(device, "c2c", (2 ** 32,), (1,), (0,), "float2", 1.0, False)
 
 
 def test_complex_dlpack_export(device):

@@ -113,6 +113,10 @@ modes.
   `sqrt`/`cos`/`sin`/`tan`/`exp`/`log`, `clip`, and `where` (all accepting an
   optional `out=` `Buffer` to avoid allocating the output buffer in hot loops),
   and `Buffer.astype` for dtype conversion.
+- **Complex numbers**: `complex64` `Buffer`s support `+`, `-`, `*`, `/`, unary
+  `-`, `==` and `!=`, with each other, with `float32` `Buffer`s and with
+  scalars, plus `abs()` and `operators.conj`/`real`/`imag`. Other operators
+  and reductions raise `TypeError` on them.
 - **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` (broadcast-aware across
   `Buffer`s or against a scalar) return a `bool` `Buffer`, matching NumPy's
   `ndarray` convention — which also makes `Buffer` unhashable, same tradeoff
@@ -951,8 +955,9 @@ with device.command_buffer() as cb:
   complex transform that keeps its shape can write over its own input.
 - The first call for a given shape compiles kernels and builds twiddle tables;
   each `Device` keeps its 32 most recently used plans.
-- Arithmetic operators don't support `complex64` Buffers yet. Multiply spectra
-  in a custom kernel, where they are `float2`.
+- Filter by multiplying the spectrum, by another spectrum or a `float32` mask:
+  `spectrum *= mask`. See [`examples/fft_blur.py`](examples/fft_blur.py). In a
+  custom kernel, `complex64` elements are `float2`.
 
 ## Binary archives
 
@@ -1081,6 +1086,9 @@ pytest tests/
 - `test_mps.py` — `Device.mps` image kernels (blur, edge, morphology,
   threshold, custom convolution, bilinear/Lanczos scaling, histograms),
   validation, cross-device checks, lifecycle, and async `GPUError` integration.
+- `test_complex.py` — `complex64` arithmetic, comparisons, casts and
+  `abs`/`conj`/`real`/`imag` against NumPy, including mixed operands and
+  extreme magnitudes.
 - `test_fft.py` — every `mtlpy.fft` function against `numpy.fft`: lengths
   covering each algorithm, axes, cropping/padding, normalization, dtypes,
   in-place and batched use, and plan-cache lifetime.

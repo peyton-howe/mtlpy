@@ -193,6 +193,31 @@ _BROADCAST_COMPARE_KERNELS = {
 }
 
 
+def _result_dtype(a: np.dtype, b: np.dtype) -> np.dtype:
+    """dtype of an elementwise op. Operands must match, except that complex64
+    also mixes with float32."""
+    if a == b:
+        return a
+    if {a, b} == {np.dtype(np.complex64), np.dtype(np.float32)}:
+        return np.dtype(np.complex64)
+    raise TypeError(f"Buffer dtype mismatch: {a} != {b}")
+
+
+def _scalar_dtype(a: np.dtype, scalar) -> np.dtype:
+    """dtype a scalar operand takes next to a Buffer of dtype a: a itself,
+    unless the scalar is complex and a is not."""
+    if np.asarray(scalar).dtype.kind != "c" or a.kind == "c":
+        return a
+    if a != np.float32:
+        raise TypeError(f"complex scalar needs a complex64 or float32 Buffer, got {a}")
+    return np.dtype(np.complex64)
+
+
+def _check_comparable(name: str, *dtypes: np.dtype) -> None:
+    if any(dt.kind == "c" for dt in dtypes) and not name.startswith(("eq", "ne")):
+        raise TypeError("complex Buffers have no ordering; only == and != are supported")
+
+
 def _resolve_binary_shapes(a: Buffer, b: Buffer) -> tuple[tuple[int, ...], bool]:
     """Resolves output shape for a binary Buffer op.
     Uses NumPy broadcasting when shapes differ and are broadcast-compatible;
@@ -1116,26 +1141,25 @@ class Device:
                 "Buffers belong to different Device instances -- Metal does not "
                 "allow sharing resources across MTLDevice objects"
             )
-        if a.dtype != b.dtype:
-            raise TypeError(f"Buffer dtype mismatch: {a.dtype} != {b.dtype}")
+        dtype = _result_dtype(a.dtype, b.dtype)
         out_shape, broadcast = _resolve_binary_shapes(a, b)
         if out is not None:
-            _validate_out_buffer(out, out_shape, a.dtype, self)
+            _validate_out_buffer(out, out_shape, dtype, self)
         else:
             # Matches a's storage, not the default -- an op on Private
             # operands should produce a Private result, not silently
             # downgrade to Shared (see Buffer.to_storage()/StorageMode).
-            out = self.empty(out_shape, a.dtype, storage=a.storage)
-        metal_type = utils.to_metal(a.dtype)
+            out = self.empty(out_shape, dtype, storage=a.storage)
+        types = [utils.to_metal_arith(dt) for dt in (a.dtype, b.dtype, dtype)]
         # Safe to alias out with a/b when shapes match (or same-size flat):
         # each GPU thread reads then writes only its own index, so an in-place
         # dispatch (out is a or b) has no cross-thread data hazard.
         if not broadcast:
-            pipeline = self.compile(shader_fn(metal_type), name)
+            pipeline = self.compile(shader_fn(*types), name)
             pipeline.run([a, b, out], out.size)
         else:
             b_name, b_shader_fn = _BROADCAST_BINARY_KERNELS[name]
-            pipeline = self.compile(b_shader_fn(metal_type), b_name)
+            pipeline = self.compile(b_shader_fn(*types), b_name)
             meta_buf = self.buffer(_pack_broadcast_meta(out_shape, a.shape, b.shape))
             pipeline.run([a, b, out, meta_buf], out.size)
         return out
@@ -1147,21 +1171,22 @@ class Device:
                 "allow sharing resources across MTLDevice objects"
             )
         _check_scalar_operand(scalar)
+        dtype = _scalar_dtype(a.dtype, scalar)
         if out is not None:
-            _validate_out_buffer(out, a.shape, a.dtype, self)
+            _validate_out_buffer(out, a.shape, dtype, self)
         else:
-            out = self.empty(a.shape, a.dtype, storage=a.storage)
-        metal_type = utils.to_metal(a.dtype)
-        pipeline   = self.compile(shader_fn(metal_type), name)
+            out = self.empty(a.shape, dtype, storage=a.storage)
+        types    = [utils.to_metal_arith(dt) for dt in (a.dtype, dtype, dtype)]
+        pipeline = self.compile(shader_fn(*types), name)
         # Always Shared regardless of a's storage: staging needs a plain CPU
         # write (.contents[:] = ...), which only Shared storage supports.
-        scalar_buf = self.buffer(np.array([scalar], dtype=a.dtype))
+        scalar_buf = self.buffer(np.array([scalar], dtype=dtype))
         pipeline.run([a, scalar_buf, out], a.size)
         return out
 
     def _negate_op(self, a: Buffer) -> Buffer:
         out        = self.empty(a.shape, a.dtype, storage=a.storage)
-        metal_type = utils.to_metal(a.dtype)
+        metal_type = utils.to_metal_arith(a.dtype)
         pipeline   = self.compile(shader.negate_kernel(metal_type), "negate")
         pipeline.run([a, out], a.size)
         return out
@@ -1172,28 +1197,30 @@ class Device:
                 "Buffers belong to different Device instances -- Metal does not "
                 "allow sharing resources across MTLDevice objects"
             )
-        if a.dtype != b.dtype:
-            raise TypeError(f"Buffer dtype mismatch: {a.dtype} != {b.dtype}")
+        _result_dtype(a.dtype, b.dtype)
+        _check_comparable(name, a.dtype, b.dtype)
         out_shape, broadcast = _resolve_binary_shapes(a, b)
         out = self.empty(out_shape, np.bool_, storage=a.storage)
-        metal_type = utils.to_metal(a.dtype)
+        types = [utils.to_metal_arith(dt) for dt in (a.dtype, b.dtype)]
         if not broadcast:
-            pipeline = self.compile(shader_fn(metal_type), name)
+            pipeline = self.compile(shader_fn(*types), name)
             pipeline.run([a, b, out], out.size)
         else:
             b_name, b_shader_fn = _BROADCAST_COMPARE_KERNELS[name]
-            pipeline = self.compile(b_shader_fn(metal_type), b_name)
+            pipeline = self.compile(b_shader_fn(*types), b_name)
             meta_buf = self.buffer(_pack_broadcast_meta(out_shape, a.shape, b.shape))
             pipeline.run([a, b, out, meta_buf], out.size)
         return out
 
     def _compare_scalar_op(self, name: str, shader_fn, a: Buffer, scalar) -> Buffer:
         _check_scalar_operand(scalar)
-        out        = self.empty(a.shape, np.bool_, storage=a.storage)
-        metal_type = utils.to_metal(a.dtype)
-        pipeline   = self.compile(shader_fn(metal_type), name)
+        dtype = _scalar_dtype(a.dtype, scalar)
+        _check_comparable(name, dtype)
+        out      = self.empty(a.shape, np.bool_, storage=a.storage)
+        types    = [utils.to_metal_arith(dt) for dt in (a.dtype, dtype)]
+        pipeline = self.compile(shader_fn(*types), name)
         # Always Shared regardless of a's storage (see _scalar_op).
-        scalar_buf = self.buffer(np.array([scalar], dtype=a.dtype))
+        scalar_buf = self.buffer(np.array([scalar], dtype=dtype))
         pipeline.run([a, scalar_buf, out], a.size)
         return out
 
